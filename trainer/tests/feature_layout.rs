@@ -27,7 +27,7 @@ fn engine_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
         features.sort_unstable();
         features
     };
-    (sorted(board.turn), sorted(board.turn.other()))
+    (sorted(board.turn()), sorted(board.turn().other()))
 }
 
 #[test]
