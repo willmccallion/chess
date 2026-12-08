@@ -1,9 +1,9 @@
 //! The engine must index its network's inputs exactly as bullet did when training it.
 
 use bullet::game::formats::bulletformat::ChessBoard;
-use bullet::game::inputs::{Chess768, SparseInputType};
+use bullet::game::inputs::{ChessBucketsMirrored, SparseInputType};
 use chess::board::Board;
-use chess::eval::own::active_features;
+use chess::eval::own::{KING_BUCKET_LAYOUT, active_features};
 use chess::types::MoveList;
 
 /// Bullet's (side to move, other side) features for `board`, read the way training reads them.
@@ -11,7 +11,7 @@ fn bullet_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
     let line = format!("{} | 0 | 0.5", board.to_fen());
     let position: ChessBoard = line.parse().unwrap();
     let (mut stm, mut ntm) = (Vec::new(), Vec::new());
-    Chess768.map_features(&position, |us, them| {
+    ChessBucketsMirrored::new(KING_BUCKET_LAYOUT).map_features(&position, |us, them| {
         stm.push(us);
         ntm.push(them);
     });

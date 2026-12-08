@@ -6,8 +6,25 @@ use crate::types::Centipawns;
 use std::fmt;
 use std::path::Path;
 
-/// Piece-square inputs: own and enemy halves of 6 piece kinds × 64 squares.
-pub const INPUTS: usize = 768;
+/// Piece-square inputs per king bucket: own and enemy halves of 6 piece kinds × 64 squares.
+pub const PIECE_SQUARE_INPUTS: usize = 768;
+/// Each side's king square to its input bucket.
+///
+/// Files a–d only, rank 1 first; the board is mirrored when the king is on e–h. The
+/// buckets are the corners and centre of the back rank, the second rank, and the rest.
+#[rustfmt::skip]
+pub const KING_BUCKET_LAYOUT: [usize; 32] = [
+    0, 0, 1, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+];
+pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
+pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS;
 /// Width of each perspective's accumulator.
 pub const HIDDEN: usize = 128;
 /// Output layers, one per band of piece counts.
@@ -47,6 +64,18 @@ const _: () = assert!(
 const WEIGHT_COUNT: usize = INPUTS * HIDDEN + HIDDEN + OUTPUT_BUCKETS * 2 * HIDDEN + OUTPUT_BUCKETS;
 /// Bullet pads the quantised file to a multiple of 64 bytes.
 const FILE_BYTES: usize = (WEIGHT_COUNT * 2).div_ceil(64) * 64;
+
+const fn bucket_count(layout: &[usize]) -> usize {
+    let mut highest = 0;
+    let mut i = 0;
+    while i < layout.len() {
+        if layout[i] > highest {
+            highest = layout[i];
+        }
+        i += 1;
+    }
+    highest + 1
+}
 
 /// One accumulator's worth of values: a column of the first layer, its biases, or the sums.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +143,7 @@ impl fmt::Display for NetLoadError {
             Self::Io(e) => write!(f, "{e}"),
             Self::WrongSize { expected, found } => write!(
                 f,
-                "expected a {expected}-byte quantised (768 -> {HIDDEN})x2 -> {OUTPUT_BUCKETS} network, found {found} bytes"
+                "expected a {expected}-byte quantised ({INPUTS} -> {HIDDEN})x2 -> {OUTPUT_BUCKETS} network, found {found} bytes"
             ),
             Self::WeightOutOfRange { layer, value } => write!(
                 f,

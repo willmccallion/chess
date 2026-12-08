@@ -8,7 +8,8 @@ mod validation;
 
 pub use accumulator::{AccumulatorStack, active_features};
 pub use network::{
-    EVAL_SCALE, HIDDEN, INPUTS, NetLoadError, Network, OUTPUT_BUCKETS, OutputBucket, QA, QB,
+    EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, NetLoadError, Network,
+    OUTPUT_BUCKETS, OutputBucket, PIECE_SQUARE_INPUTS, QA, QB,
 };
 pub use validation::{WdlShare, position_loss};
 
@@ -82,7 +83,7 @@ impl IncrementalState for AccumulatorStack {
 
 #[cfg(test)]
 mod tests {
-    use super::accumulator::feature_index;
+    use super::accumulator::{KingView, feature_index};
     use super::network::tests::net_bytes;
     use super::*;
     use crate::board::Board;
@@ -107,16 +108,43 @@ mod tests {
     }
 
     #[test]
-    fn features_follow_bullets_chess768_layout() {
-        let white_pawn_e2 = feature_index(Color::White, Color::White, PieceKind::Pawn, 12);
+    fn features_with_the_king_in_the_first_bucket_follow_chess768() {
+        let white_view = KingView::new(Color::White, 0);
+        let black_view = KingView::new(Color::Black, 56);
+
+        let white_pawn_e2 =
+            feature_index(Color::White, white_view, Color::White, PieceKind::Pawn, 12);
         let white_pawn_e2_for_black =
-            feature_index(Color::Black, Color::White, PieceKind::Pawn, 12);
+            feature_index(Color::Black, black_view, Color::White, PieceKind::Pawn, 12);
         let black_king_e8_for_black =
-            feature_index(Color::Black, Color::Black, PieceKind::King, 60);
+            feature_index(Color::Black, black_view, Color::Black, PieceKind::King, 60);
 
         assert_eq!(white_pawn_e2, 12);
         assert_eq!(white_pawn_e2_for_black, 384 + 52);
         assert_eq!(black_king_e8_for_black, 5 * 64 + 4);
+    }
+
+    #[test]
+    fn a_king_on_the_right_half_mirrors_files_and_picks_its_bucket() {
+        let e1 = 4;
+        let e8 = 60;
+        let white_view = KingView::new(Color::White, e1);
+
+        let white_pawn_e2 =
+            feature_index(Color::White, white_view, Color::White, PieceKind::Pawn, 12);
+
+        // e1 folds onto d1, bucket 1 of the layout; e2 mirrors onto d2.
+        assert_eq!(white_pawn_e2, 768 + 11);
+        assert_eq!(KingView::new(Color::Black, e8), white_view);
+    }
+
+    #[test]
+    fn a_king_beyond_the_second_rank_uses_the_last_bucket() {
+        let view = KingView::new(Color::White, 16);
+
+        let white_pawn_a2 = feature_index(Color::White, view, Color::White, PieceKind::Pawn, 8);
+
+        assert_eq!(white_pawn_a2, 3 * 768 + 8);
     }
 
     #[test]
