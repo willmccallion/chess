@@ -346,6 +346,7 @@ fn go_searchmoves_restricts_the_best_move() {
 }
 
 /// The `info string eval:` line the engine prints for its current position.
+#[cfg(feature = "stockfish-nnue")]
 fn eval_line(engine: &mut Engine) -> String {
     engine.send("isready");
     engine
@@ -370,6 +371,7 @@ fn changing_the_evaluator_after_isready_keeps_the_engine_running() {
     assert!(reply.is_ok(), "no readyok; output {:?}", reply.unwrap_err());
 }
 
+#[cfg(feature = "stockfish-nnue")]
 #[test]
 fn a_new_evaluator_takes_effect_and_switching_back_restores_the_first() {
     let mut engine = Engine::start();
