@@ -272,7 +272,7 @@ python3 tools/nnue_check.py --stockfish "$STOCKFISH" --epd "$CHESS_BOOK_UHO" --c
 
 ### Our own network
 
-`--eval own` evaluates with a network trained from the engine's own self-play games, with nothing taken from Stockfish: a `(768 → 128)×2 → 1` perspective network (piece-square inputs, SCReLU) in the quantised format [bullet](https://github.com/jw1912/bullet) saves. The architecture and quantisation constants live in `src/eval/own/network.rs`, and the trainer reads them from there. The network file is read at runtime: `--own-net <file>` on the command line, the UCI option `OwnEvalFile`, or `$CHESS_NNUE_OWN` set at build time. Networks are kept out of git.
+`--eval own` evaluates with a network trained from the engine's own self-play games, with nothing taken from Stockfish: a `(768 → 128)×2 → 1` perspective network (piece-square inputs, SCReLU) with 8 output layers chosen by piece count in the quantised format [bullet](https://github.com/jw1912/bullet) saves. The architecture and quantisation constants live in `src/eval/own/network.rs`, and the trainer reads them from there. The network file is read at runtime: `--own-net <file>` on the command line, the UCI option `OwnEvalFile`, or `$CHESS_NNUE_OWN` set at build time. Networks are kept out of git.
 
 Training happens in generations. Generation 0's games are played by the bootstrap evaluation; each later generation's games are played by the previous network. The trainer is a separate Cargo project in `trainer/` with its own dev shell, which has CUDA and `bullet-utils` (`nix develop .#trainer`, or `direnv allow` in `trainer/`). Both pin the same bullet revision.
 

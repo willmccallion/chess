@@ -69,7 +69,7 @@ mod tests {
 
     /// Evaluates every position as level, so its win chance is exactly one half.
     fn level_net() -> Network {
-        Network::from_bytes(&net_bytes(|_, _| 0, |_| 0, |_| 0, 0)).unwrap()
+        Network::from_bytes(&net_bytes(|_, _| 0, |_| 0, |_, _| 0, |_| 0)).unwrap()
     }
 
     fn position(fen: &str, score: i32, result: GameResult) -> TrainingPosition {
