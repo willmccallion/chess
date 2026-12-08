@@ -3,9 +3,11 @@
 
 mod accumulator;
 mod network;
+mod validation;
 
 pub use accumulator::{AccumulatorStack, active_features};
 pub use network::{EVAL_SCALE, HIDDEN, INPUTS, NetLoadError, Network, QA, QB};
+pub use validation::{WdlShare, position_loss};
 
 use super::{Evaluator, IncrementalState, NetCache, PositionView};
 use crate::types::{Centipawns, Color, Move};

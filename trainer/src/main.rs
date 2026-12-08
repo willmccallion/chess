@@ -8,7 +8,7 @@ use bullet::trainer::schedule::{TrainingSchedule, TrainingSteps, lr, wdl};
 use bullet::trainer::settings::LocalSettings;
 use bullet::value::ValueTrainerBuilder;
 use bullet::value::loader::DirectSequentialDataLoader;
-use chess::eval::own::{EVAL_SCALE, HIDDEN, INPUTS, QA, QB};
+use chess::eval::own::{EVAL_SCALE, HIDDEN, INPUTS, QA, QB, WdlShare};
 use clap::Parser;
 
 const BATCH_SIZE: usize = 16_384;
@@ -29,7 +29,7 @@ struct Args {
     #[arg(long, default_value_t = 40)]
     superbatches: usize,
     /// Share of each target taken from the game result rather than the search score
-    #[arg(long, default_value_t = 0.75)]
+    #[arg(long, default_value_t = WdlShare::DEFAULT.get())]
     wdl: f32,
     /// Starting learning rate, decayed along a cosine to a small fraction of it
     #[arg(long, default_value_t = 0.001)]
