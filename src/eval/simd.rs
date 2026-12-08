@@ -1,10 +1,13 @@
-//! SIMD kernels shared by the networks: fused accumulator updates, with a scalar fallback
-//! for builds without AVX2.
+//! SIMD kernels shared by the networks: fused accumulator updates and the `SCReLU` output
+//! dot product, each with a scalar fallback for builds without AVX2.
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use std::arch::x86_64::{
-    __m256i, _mm_loadu_si128, _mm256_add_epi16, _mm256_cvtepi8_epi16, _mm256_loadu_si256,
-    _mm256_setzero_si256, _mm256_storeu_si256, _mm256_sub_epi16,
+    __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_shuffle_epi32,
+    _mm256_add_epi16, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
+    _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_max_epi16,
+    _mm256_min_epi16, _mm256_mullo_epi16, _mm256_set1_epi16, _mm256_setzero_si256,
+    _mm256_storeu_si256, _mm256_sub_epi16,
 };
 
 /// A weight matrix whose rows are `N` lanes wide, stored as i16 or i8.
@@ -154,6 +157,74 @@ unsafe fn update_rows_avx2<const N: usize, W: WeightRows<N> + ?Sized>(
     }
 }
 
+/// Sum of the eight i32 lanes of `v`.
+///
+/// # Safety
+/// AVX2 must be available.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+pub unsafe fn horizontal_sum(v: __m256i) -> i32 {
+    // SAFETY: the caller guarantees AVX2.
+    unsafe {
+        let quad = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        let pair = _mm_add_epi32(quad, _mm_shuffle_epi32(quad, 0b01_00_11_10));
+        let single = _mm_add_epi32(pair, _mm_shuffle_epi32(pair, 0b10_11_00_01));
+        _mm_cvtsi128_si32(single)
+    }
+}
+
+/// `Σ clamp(a, 0, clip)² × w` over the lanes, exact when every `clip × w` fits in i16 and
+/// the sum fits in i32.
+#[inline(always)]
+pub fn screlu_dot<const N: usize>(activations: &[i16; N], weights: &[i16; N], clip: i16) -> i32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if N.is_multiple_of(REG_LANES) {
+        // SAFETY: AVX2 is enabled at compile time and N is a multiple of the register width.
+        return unsafe { screlu_dot_avx2(activations, weights, clip) };
+    }
+    screlu_dot_scalar(activations, weights, clip)
+}
+
+fn screlu_dot_scalar<const N: usize>(activations: &[i16; N], weights: &[i16; N], clip: i16) -> i32 {
+    activations
+        .iter()
+        .zip(weights)
+        .map(|(&a, &w)| {
+            let clipped = a.clamp(0, clip);
+            i32::from(clipped * w) * i32::from(clipped)
+        })
+        .sum()
+}
+
+/// Multiplies the clipped activation by its weight in i16 first, so one `madd` multiplies
+/// by the activation again and sums neighbouring lanes into i32.
+///
+/// # Safety
+/// AVX2 must be available and `N` a multiple of `REG_LANES`.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn screlu_dot_avx2<const N: usize>(
+    activations: &[i16; N],
+    weights: &[i16; N],
+    clip: i16,
+) -> i32 {
+    // SAFETY: lane + REG_LANES <= N keeps every load inside both arrays; the caller
+    // guarantees AVX2.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let ceiling = _mm256_set1_epi16(clip);
+        let mut sum = zero;
+        for lane in (0..N).step_by(REG_LANES) {
+            let a = _mm256_loadu_si256(activations.as_ptr().add(lane).cast());
+            let w = _mm256_loadu_si256(weights.as_ptr().add(lane).cast());
+            let clipped = _mm256_min_epi16(_mm256_max_epi16(a, zero), ceiling);
+            let weighted = _mm256_mullo_epi16(clipped, w);
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(weighted, clipped));
+        }
+        horizontal_sum(sum)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +260,27 @@ mod tests {
             WeightRows::<N>::apply_scalar(narrow.as_slice(), r, &mut stepwise, true);
         }
         assert_eq!(fused, stepwise);
+    }
+
+    #[test]
+    fn screlu_dot_matches_scalar_at_the_clip_and_weight_bounds() {
+        const N: usize = 128;
+        const CLIP: i16 = 255;
+        let activations: [i16; N] =
+            std::array::from_fn(|i| [CLIP, i16::MAX, i16::MIN, -5, 17, CLIP + 1][i % 6]);
+        let weights: [i16; N] = std::array::from_fn(|i| if i % 3 == 0 { -128 } else { 128 });
+
+        let fast = screlu_dot(&activations, &weights, CLIP);
+
+        assert_eq!(fast, screlu_dot_scalar(&activations, &weights, CLIP));
+        let expected: i64 = activations
+            .iter()
+            .zip(&weights)
+            .map(|(&a, &w)| {
+                let clipped = i64::from(a.clamp(0, CLIP));
+                clipped * clipped * i64::from(w)
+            })
+            .sum();
+        assert_eq!(i64::from(fast), expected);
     }
 }

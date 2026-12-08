@@ -1,12 +1,14 @@
 //! SIMD kernels for Stockfish's network layers; the accumulator kernels are shared in
 //! `crate::eval::simd`.
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use crate::eval::simd::horizontal_sum;
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m256i, _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_set1_epi16,
-    _mm_shuffle_epi32, _mm_storeu_si128, _mm256_add_epi16, _mm256_castsi256_ps,
-    _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_dpbusd_avx_epi32, _mm256_extracti128_si256,
-    _mm256_loadu_si256, _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps, _mm256_mulhi_epi16,
+    __m256i, _mm_add_epi16, _mm_loadu_si128, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi16,
+    _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_dpbusd_avx_epi32, _mm256_loadu_si256,
+    _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps, _mm256_mulhi_epi16,
     _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32,
     _mm256_setzero_si256, _mm256_slli_epi16, _mm256_storeu_si256,
 };
@@ -71,12 +73,7 @@ fn dot_u8_i8_avx2(input: &[u8], weights: &[i8]) -> i32 {
             let w = _mm256_loadu_si256(weights.as_ptr().add(offset).cast());
             acc = dpbusd(acc, x, w);
         }
-        let lo = _mm256_castsi256_si128(acc);
-        let hi = _mm256_extracti128_si256(acc, 1);
-        let quad = _mm_add_epi32(lo, hi);
-        let pair = _mm_add_epi32(quad, _mm_shuffle_epi32(quad, 0b01_00_11_10));
-        let single = _mm_add_epi32(pair, _mm_shuffle_epi32(pair, 0b10_11_00_01));
-        _mm_cvtsi128_si32(single)
+        horizontal_sum(acc)
     };
     for i in chunks * LANES..len {
         sum += i32::from(input[i]) * i32::from(weights[i]);
