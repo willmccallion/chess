@@ -317,23 +317,6 @@ fn color_from_token(token: &str) -> Option<Color> {
     }
 }
 
-const fn result_token(result: GameResult) -> &'static str {
-    match result {
-        GameResult::WhiteWin => "1-0",
-        GameResult::BlackWin => "0-1",
-        GameResult::Draw => "1/2-1/2",
-    }
-}
-
-fn result_from_token(token: &str) -> Option<GameResult> {
-    match token {
-        "1-0" => Some(GameResult::WhiteWin),
-        "0-1" => Some(GameResult::BlackWin),
-        "1/2-1/2" => Some(GameResult::Draw),
-        _ => None,
-    }
-}
-
 fn eval_token(eval: Eval) -> String {
     match eval {
         Eval::Checkmated => "mated".to_string(),
@@ -387,7 +370,7 @@ fn format_game(game: &GameRecord) -> String {
         game.played_at.0.to_string(),
         color_token(game.human).to_string(),
         game.level.number().to_string(),
-        result_token(game.result).to_string(),
+        game.result.pgn_token().to_string(),
         game.ending.token().to_string(),
         u8::from(game.blunder_check).to_string(),
         game.start_fen.clone(),
@@ -426,7 +409,7 @@ fn parse_game(line: &str) -> Option<GameRecord> {
         played_at: UnixTime(played_at.parse().ok()?),
         human: color_from_token(human)?,
         level: Level::new(level.parse().ok()?)?,
-        result: result_from_token(result)?,
+        result: GameResult::from_pgn_token(result)?,
         ending: Ending::from_token(ending)?,
         blunder_check: *blunder_check == "1",
         start_fen: (*start_fen).to_string(),
