@@ -27,7 +27,7 @@ struct Args {
     #[arg(long, default_value_t = WdlShare::DEFAULT.get())]
     wdl: f32,
     /// Starting learning rate, decayed along a cosine to a small fraction of it
-    #[arg(long, default_value_t = 0.001)]
+    #[arg(long, default_value_t = 0.002)]
     lr: f32,
     /// Save a checkpoint every this many superbatches (and always after the last)
     #[arg(long, default_value_t = 10)]
