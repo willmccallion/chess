@@ -312,6 +312,8 @@ target/release/chess validate --data data/val-gen2.txt \
 
 A build loads only networks of its own architecture, so comparing widths needs one build per width.
 
+After changing the architecture, check that the engine reads a checkpoint as bullet wrote it: in the trainer shell, `cargo run --release --bin check_net -- checkpoints/<net-id>-<superbatch> --data ../data/val-gen2.txt` compares the engine's quantised evaluation with bullet's float evaluation position by position. Quantisation accounts for a few centipawns; a layout mismatch shows as far more.
+
 ---
 
 ## Acknowledgements

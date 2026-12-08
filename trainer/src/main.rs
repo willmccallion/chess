@@ -1,15 +1,9 @@
-//! Trains the engine's own network with bullet. The architecture and quantisation come from
-//! `chess::eval::own`, so a checkpoint's `quantised.bin` loads with `--eval own --own-net`.
+//! Trains the engine's own network with bullet on shuffled bulletformat data.
 
-use bullet::game::inputs::Chess768;
-use bullet::game::outputs::MaterialCount;
-use bullet::nn::optimiser::AdamW;
-use bullet::trainer::save::SavedFormat;
 use bullet::trainer::schedule::{TrainingSchedule, TrainingSteps, lr, wdl};
 use bullet::trainer::settings::LocalSettings;
-use bullet::value::ValueTrainerBuilder;
 use bullet::value::loader::DirectSequentialDataLoader;
-use chess::eval::own::{EVAL_SCALE, HIDDEN, INPUTS, OUTPUT_BUCKETS, QA, QB, WdlShare};
+use chess::eval::own::{EVAL_SCALE, WdlShare};
 use clap::Parser;
 
 const BATCH_SIZE: usize = 16_384;
@@ -48,30 +42,7 @@ struct Args {
 fn main() {
     let args = Args::parse();
 
-    let mut trainer = ValueTrainerBuilder::default()
-        .dual_perspective()
-        .optimiser(AdamW)
-        .inputs(Chess768)
-        .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
-        .save_format(&[
-            SavedFormat::id("l0w").round().quantise::<i16>(QA),
-            SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            // Bucket by bucket, as the engine reads it.
-            SavedFormat::id("l1w")
-                .round()
-                .quantise::<i16>(QB)
-                .transpose(),
-            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
-        ])
-        .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-            let l0 = builder.new_affine("l0", INPUTS, HIDDEN);
-            let l1 = builder.new_affine("l1", 2 * HIDDEN, OUTPUT_BUCKETS);
-            let stm_hidden = l0.forward(stm_inputs).screlu();
-            let ntm_hidden = l0.forward(ntm_inputs).screlu();
-            l1.forward(stm_hidden.concat(ntm_hidden))
-                .select(output_buckets)
-        });
+    let mut trainer = chess_trainer::network();
 
     let schedule = TrainingSchedule {
         net_id: args.net_id,
