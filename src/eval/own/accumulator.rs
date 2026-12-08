@@ -2,7 +2,10 @@
 //! changes each move records.
 
 use super::network::{Column, Network};
-use crate::eval::{Change, MAX_PIECE_CHANGES, PieceChange, PositionView, record_piece_changes};
+use crate::eval::simd::update_rows_from;
+use crate::eval::{
+    Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView, record_piece_changes,
+};
 use crate::types::{Color, Move, Piece, PieceKind, StackVec};
 
 /// Bullet's `Chess768` index of `owner`'s `kind` on `square`, seen from `perspective`:
@@ -42,31 +45,53 @@ pub fn active_features(position: PositionView, perspective: Color) -> impl Itera
 /// Accumulators of one position, indexed by perspective.
 type Pair = [Column; 2];
 
-fn refreshed(net: &Network, position: PositionView) -> Pair {
-    [Color::White, Color::Black].map(|perspective| {
-        let mut column = net.feature_bias;
+/// A FEN can hold more pieces than a game, but never more than one per square.
+const MAX_PIECES: usize = 64;
+
+// These write into the stack's accumulators: building a pair and returning it compiles
+// to memmove calls that cost more than the updates themselves.
+fn refresh(net: &Network, position: PositionView, pair: &mut Pair) {
+    for perspective in [Color::White, Color::Black] {
+        let mut features = FeatureChanges::<MAX_PIECES>::default();
         for feature in active_features(position, perspective) {
-            column.add(net.feature(feature));
+            features.push(feature, Change::Add);
         }
-        column
-    })
+        accumulate(
+            net,
+            &net.feature_bias,
+            &features,
+            &mut pair[perspective as usize],
+        );
+    }
 }
 
-fn updated(net: &Network, parent: &Pair, changes: &[PieceChange]) -> Pair {
-    let mut pair = *parent;
+fn update(net: &Network, parent: &Pair, changes: &[PieceChange], pair: &mut Pair) {
     for perspective in [Color::White, Color::Black] {
-        let column = &mut pair[perspective as usize];
+        let mut features = FeatureChanges::<MAX_PIECE_CHANGES>::default();
         for change in changes {
-            let Some(feature) = piece_feature(perspective, change.piece, change.sq) else {
-                continue;
-            };
-            match change.action {
-                Change::Add => column.add(net.feature(feature)),
-                Change::Remove => column.sub(net.feature(feature)),
+            if let Some(feature) = piece_feature(perspective, change.piece, change.sq) {
+                features.push(feature, change.action);
             }
         }
+        let side = perspective as usize;
+        accumulate(net, &parent[side], &features, &mut pair[side]);
     }
-    pair
+}
+
+/// `out = base` plus the added features' weights minus the removed ones', in one pass.
+fn accumulate<const N: usize>(
+    net: &Network,
+    base: &Column,
+    features: &FeatureChanges<N>,
+    out: &mut Column,
+) {
+    update_rows_from(
+        &base.0,
+        &mut out.0,
+        net.feature_weights(),
+        features.adds.as_slice(),
+        features.subs.as_slice(),
+    );
 }
 
 #[derive(Clone)]
@@ -150,7 +175,7 @@ impl AccumulatorStack {
             self.update_from(net, base);
         } else {
             let ply = &mut self.plies[self.top];
-            ply.accumulators = refreshed(net, position);
+            refresh(net, position, &mut ply.accumulators);
             ply.computed = true;
         }
         &self.plies[self.top].accumulators
@@ -166,8 +191,12 @@ impl AccumulatorStack {
         for index in base + 1..=self.top {
             let (before, after) = self.plies.split_at_mut(index);
             let ply = &mut after[0];
-            ply.accumulators =
-                updated(net, &before[index - 1].accumulators, ply.changes.as_slice());
+            update(
+                net,
+                &before[index - 1].accumulators,
+                ply.changes.as_slice(),
+                &mut ply.accumulators,
+            );
             ply.computed = true;
         }
     }

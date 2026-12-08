@@ -48,24 +48,12 @@ pub struct Column(pub [i16; HIDDEN]);
 
 impl Column {
     pub const ZERO: Self = Self([0; HIDDEN]);
-
-    pub fn add(&mut self, other: &Self) {
-        for (value, &delta) in self.0.iter_mut().zip(&other.0) {
-            *value += delta;
-        }
-    }
-
-    pub fn sub(&mut self, other: &Self) {
-        for (value, &delta) in self.0.iter_mut().zip(&other.0) {
-            *value -= delta;
-        }
-    }
 }
 
 pub struct Network {
-    /// Column `i` is what input feature `i` adds to an accumulator.
-    /// One column per input feature.
-    feature_weights: Box<[Column]>,
+    /// What each input feature adds to an accumulator: `HIDDEN` values per feature, in
+    /// feature order.
+    feature_weights: Box<[i16]>,
     pub(super) feature_bias: Column,
     /// Output weights for the side to move's accumulator, then the other side's.
     output_weights: [Column; 2],
@@ -148,8 +136,8 @@ impl Network {
             pairs: bytes.as_chunks::<2>().0.iter(),
             file_bytes: bytes.len(),
         };
-        let feature_weights = (0..INPUTS)
-            .map(|_| values.column("feature", MAX_FEATURE_WEIGHT))
+        let feature_weights = (0..INPUTS * HIDDEN)
+            .map(|_| values.next_bounded("feature", MAX_FEATURE_WEIGHT))
             .collect::<Result<_, _>>()?;
         let feature_bias = values.column("feature bias", MAX_FEATURE_WEIGHT)?;
         let output_weights = [
@@ -165,8 +153,8 @@ impl Network {
         })
     }
 
-    pub(super) fn feature(&self, index: usize) -> &Column {
-        &self.feature_weights[index]
+    pub(super) fn feature_weights(&self) -> &[i16] {
+        &self.feature_weights
     }
 
     /// Centipawns for the side to move, from its accumulator and the other side's.

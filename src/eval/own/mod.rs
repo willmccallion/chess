@@ -160,6 +160,28 @@ mod tests {
     }
 
     #[test]
+    fn a_position_with_more_pieces_than_a_game_allows_still_evaluates() {
+        let net = random_net();
+        let crowded =
+            Board::from_fen("k7/pppppppp/RRRRRRRR/RRRRRRRR/RRRRRRRR/RRRRRRRR/8/7K w - - 0 1")
+                .unwrap();
+
+        let cp = refreshed_eval(&net, &crowded);
+
+        let summed = [Color::White, Color::Black].map(|perspective| {
+            let mut column = net.feature_bias;
+            for feature in active_features(crowded.position_view(), perspective) {
+                let row = &net.feature_weights()[feature * HIDDEN..(feature + 1) * HIDDEN];
+                for (value, &weight) in column.0.iter_mut().zip(row) {
+                    *value = value.wrapping_add(weight);
+                }
+            }
+            column
+        });
+        assert_eq!(cp, net.output(&summed[0], &summed[1]));
+    }
+
+    #[test]
     fn colour_flipped_positions_evaluate_the_same() {
         let net = random_net();
         let pairs = [
