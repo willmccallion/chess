@@ -6,7 +6,7 @@
 //! (the schedule and step sizes follow `OpenBench`).
 
 use crate::game_runner::{
-    EngineResult, GameClock, GameConfig, GameEndReason, GameResult, StartPosition, Wdl, play_game,
+    GameClock, GameConfig, GameEndReason, GameResult, Outcome, StartPosition, Wdl, play_game,
 };
 use crate::search_params::{PARAM_SPECS, ParamSpec};
 use crate::tournament::start_match_engine;
@@ -214,8 +214,8 @@ fn play_pair(
     if first.reason == GameEndReason::EngineCrash || second.reason == GameEndReason::EngineCrash {
         return Ok(None);
     }
-    let result = EngineResult::of(first.result, Color::White).signed()
-        + EngineResult::of(second.result, Color::Black).signed();
+    let result = Outcome::of(first.result, Color::White).signed()
+        + Outcome::of(second.result, Color::Black).signed();
     Ok(Some((result, [first.result, second.result])))
 }
 
@@ -262,8 +262,8 @@ fn worker(
         {
             let mut state = estimate.lock().map_err(|_| "estimate lock poisoned")?;
             state.apply(&job, result, config.pairs);
-            state.score.add(EngineResult::of(games[0], Color::White));
-            state.score.add(EngineResult::of(games[1], Color::Black));
+            state.score.add(Outcome::of(games[0], Color::White));
+            state.score.add(Outcome::of(games[1], Color::Black));
             if state.completed % REPORT_EVERY == 0 {
                 report(&state, config, started);
             }

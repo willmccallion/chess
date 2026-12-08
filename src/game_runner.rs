@@ -42,17 +42,17 @@ pub enum GameEndReason {
     FlagFall,
 }
 
-/// How a game went for one engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EngineResult {
+/// How a game or puzzle went for one side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Outcome {
     Win,
-    Loss,
     Draw,
+    Loss,
 }
 
-impl EngineResult {
-    /// The result for the engine that played `side`.
-    pub(crate) const fn of(result: GameResult, side: Color) -> Self {
+impl Outcome {
+    /// The outcome for whoever played `side`.
+    pub const fn of(result: GameResult, side: Color) -> Self {
         match (result, side) {
             (GameResult::Draw, _) => Self::Draw,
             (GameResult::WhiteWin, Color::White) | (GameResult::BlackWin, Color::Black) => {
@@ -64,7 +64,7 @@ impl EngineResult {
         }
     }
 
-    pub(crate) const fn points(self) -> f64 {
+    pub const fn points(self) -> f64 {
         match self {
             Self::Win => 1.0,
             Self::Draw => 0.5,
@@ -91,11 +91,11 @@ pub(crate) struct Wdl {
 }
 
 impl Wdl {
-    pub(crate) const fn add(&mut self, result: EngineResult) {
+    pub(crate) const fn add(&mut self, result: Outcome) {
         match result {
-            EngineResult::Win => self.wins += 1,
-            EngineResult::Loss => self.losses += 1,
-            EngineResult::Draw => self.draws += 1,
+            Outcome::Win => self.wins += 1,
+            Outcome::Loss => self.losses += 1,
+            Outcome::Draw => self.draws += 1,
         }
     }
 

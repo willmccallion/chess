@@ -1,5 +1,7 @@
 //! Elo ratings for you, the coach's levels and puzzles.
 
+use crate::game_runner::Outcome;
+
 /// A rating on the Elo scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Elo(pub i32);
@@ -14,23 +16,6 @@ impl Elo {
 const PROVISIONAL_GAMES: usize = 20;
 const PROVISIONAL_K: f64 = 40.0;
 const SETTLED_K: f64 = 20.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Outcome {
-    Win,
-    Draw,
-    Loss,
-}
-
-impl Outcome {
-    pub const fn points(self) -> f64 {
-        match self {
-            Self::Win => 1.0,
-            Self::Draw => 0.5,
-            Self::Loss => 0.0,
-        }
-    }
-}
 
 /// The score `player` is expected to make against `opponent`, from 0 to 1.
 pub fn expected_score(player: Elo, opponent: Elo) -> f64 {
