@@ -390,16 +390,18 @@ pub enum EvalState {
 impl EvalState {
     #[cfg(feature = "stockfish-nnue")]
     const fn stockfish(&mut self) -> Option<&mut stockfish::accumulator::AccumulatorStack> {
-        match self {
-            Self::Stockfish(stack) => Some(stack),
-            _ => None,
+        if let Self::Stockfish(stack) = self {
+            Some(stack)
+        } else {
+            None
         }
     }
 
     const fn own(&mut self) -> Option<&mut own::AccumulatorStack> {
-        match self {
-            Self::Own(stack) => Some(stack),
-            _ => None,
+        if let Self::Own(stack) = self {
+            Some(stack)
+        } else {
+            None
         }
     }
 
