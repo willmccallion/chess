@@ -12,7 +12,7 @@ pub use network::{
     EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, NetLoadError, Network,
     OUTPUT_BUCKETS, OutputBucket, PIECE_SQUARE_INPUTS, QA, QB,
 };
-pub use threats::{MAX_THREATS, THREAT_INPUTS, THREAT_OFFSET, active_threats, attacks};
+pub use threats::{Army, MAX_THREATS, THREAT_INPUTS, THREAT_OFFSET, active_threats, hanging};
 pub use validation::{WdlShare, position_loss};
 
 use super::{Evaluator, IncrementalState, NetCache, PositionView};

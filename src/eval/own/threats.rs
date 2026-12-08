@@ -1,5 +1,6 @@
-//! Threat inputs: one feature per piece an enemy piece attacks, indexed like the piece
-//! inputs and mirrored with them, after the piece inputs. They change on most moves, so
+//! Threat inputs: one feature per hanging piece, one an enemy piece attacks while nothing
+//! defends it or while a cheaper piece attacks it, indexed like the piece inputs and
+//! mirrored with them, after the piece inputs. They change on most moves, so
 //! they are computed for each evaluation rather than kept on the accumulator stack.
 
 use super::accumulator::KingView;
@@ -25,19 +26,47 @@ const KINDS: [PieceKind; 6] = [
     PieceKind::King,
 ];
 
-/// Squares one side attacks, from its pieces' squares by kind (pawns first) and every
-/// occupied square. `pawns_capture_as` sets which way its pawns capture.
-pub fn attacks(pieces: &[Bitboard; 6], pawns_capture_as: Color, occupied: Bitboard) -> Bitboard {
-    let mut attacked = 0;
-    for kind in KINDS {
-        let mut squares = pieces[kind as usize];
-        while squares != 0 {
-            let square = squares.trailing_zeros() as usize;
-            squares &= squares - 1;
-            attacked |= piece_attacks(kind, pawns_capture_as, square, occupied);
-        }
+/// Rough piece values, by kind, for telling a cheaper attacker; kings never hang.
+const VALUES: [u32; 5] = [1, 3, 3, 5, 9];
+
+/// One side's pieces: their squares by kind, pawns first, and which way its pawns capture.
+pub struct Army {
+    pub pieces: [Bitboard; 6],
+    pub pawns_capture_as: Color,
+}
+
+impl Army {
+    /// Squares this army attacks with each kind of piece, given every occupied square.
+    fn attacks_by_kind(&self, occupied: Bitboard) -> [Bitboard; 6] {
+        KINDS.map(|kind| {
+            let mut attacked = 0;
+            let mut squares = self.pieces[kind as usize];
+            while squares != 0 {
+                let square = squares.trailing_zeros() as usize;
+                squares &= squares - 1;
+                attacked |= piece_attacks(kind, self.pawns_capture_as, square, occupied);
+            }
+            attacked
+        })
     }
-    attacked
+}
+
+/// Squares of `own`'s pieces, other than its king, that hang to `enemy`: attacked and
+/// undefended, or attacked by a cheaper piece.
+pub fn hanging(own: &Army, enemy: &Army, occupied: Bitboard) -> Bitboard {
+    let union = |attacks: [Bitboard; 6]| attacks.iter().fold(0, |all, &bb| all | bb);
+    let enemy_attacks = enemy.attacks_by_kind(occupied);
+    let undefended = union(enemy_attacks) & !union(own.attacks_by_kind(occupied));
+    let mut hung = 0;
+    for (victim, &value) in VALUES.iter().enumerate() {
+        let cheaper = VALUES
+            .iter()
+            .zip(enemy_attacks)
+            .filter(|&(&attacker, _)| attacker < value)
+            .fold(0, |all, (_, attacks)| all | attacks);
+        hung |= own.pieces[victim] & (undefended | cheaper);
+    }
+    hung
 }
 
 fn piece_attacks(kind: PieceKind, side: Color, square: usize, occupied: Bitboard) -> Bitboard {
@@ -68,24 +97,27 @@ pub(super) const fn threat_index(
     THREAT_OFFSET + view.mirrored_feature(perspective, owner, kind, square)
 }
 
-fn pieces_of(position: PositionView, color: Color) -> [Bitboard; 6] {
-    KINDS.map(|kind| position.piece_bb[Piece::from_kind(kind, color).index()])
+fn army_of(position: PositionView, color: Color) -> Army {
+    Army {
+        pieces: KINDS.map(|kind| position.piece_bb[Piece::from_kind(kind, color).index()]),
+        pawns_capture_as: color,
+    }
 }
 
-/// Squares of each side's pieces that the other side attacks, indexed by owner.
-fn attacked_pieces(position: PositionView) -> [Bitboard; 2] {
-    let white = pieces_of(position, Color::White);
-    let black = pieces_of(position, Color::Black);
-    let white_attacks = attacks(&white, Color::White, position.occupied);
-    let black_attacks = attacks(&black, Color::Black, position.occupied);
-    let all = |pieces: [Bitboard; 6]| pieces.iter().fold(0, |union, &bb| union | bb);
-    [all(white) & black_attacks, all(black) & white_attacks]
+/// Squares of each side's hanging pieces, indexed by owner.
+fn hanging_pieces(position: PositionView) -> [Bitboard; 2] {
+    let white = army_of(position, Color::White);
+    let black = army_of(position, Color::Black);
+    [
+        hanging(&white, &black, position.occupied),
+        hanging(&black, &white, position.occupied),
+    ]
 }
 
 /// Threat inputs active in `position` from `perspective`.
 pub fn active_threats(position: PositionView, perspective: Color) -> StackVec<usize, MAX_THREATS> {
     let view = KingView::of(position, perspective);
-    threat_features(position, perspective, view, &attacked_pieces(position))
+    threat_features(position, perspective, view, &hanging_pieces(position))
 }
 
 /// `pieces` (the stack's accumulators, indexed by perspective) plus the threat inputs
@@ -96,7 +128,7 @@ pub(super) fn add_threats(
     pieces: &[Column; 2],
     out: &mut [Column; 2],
 ) {
-    let attacked = attacked_pieces(position);
+    let attacked = hanging_pieces(position);
     for perspective in [Color::White, Color::Black] {
         let side = perspective as usize;
         let view = KingView::of(position, perspective);
@@ -146,32 +178,47 @@ mod tests {
     }
 
     #[test]
-    fn a_knight_a_pawn_attacks_is_the_only_threat() {
-        // White king a1, black king a8, white knight d4, black pawn e5 attacking it.
-        let fen = "k7/8/8/4p3/3N4/8/8/K7 w - - 0 1";
+    fn a_piece_attacked_by_a_cheaper_one_hangs_even_when_defended() {
+        // White knight d4, defended by the pawn on c3, attacked by the black pawn on e5.
+        let fen = "k7/8/8/4p3/3N4/2P5/8/K7 w - - 0 1";
         let view = KingView::new(Color::White, 0);
 
         let features = threats_of(fen, Color::White);
 
         let knight_d4 = threat_index(Color::White, view, Color::White, PieceKind::Knight, 27);
-        let pawn_e5 = threat_index(Color::White, view, Color::Black, PieceKind::Pawn, 36);
-        // The knight on d4 attacks e6 and c6, not e5, so only the knight is threatened.
         assert_eq!(features, [knight_d4]);
-        assert_ne!(knight_d4, pawn_e5);
     }
 
     #[test]
-    fn a_slider_stops_at_the_first_piece_in_its_way() {
-        // The white rook on a2 sees the black knight on a5 but not the black queen on a6.
+    fn a_defended_piece_attacked_by_a_dearer_one_does_not_hang() {
+        // The white rook on a2 attacks the black knight on a5, which the queen on a6 defends.
         let fen = "7k/8/q7/n7/8/8/R7/7K w - - 0 1";
+
+        let features = threats_of(fen, Color::White);
+
+        assert_eq!(features, []);
+    }
+
+    #[test]
+    fn an_undefended_attacked_piece_hangs_and_a_slider_stops_at_it() {
+        // The white rook on a2 sees the undefended black knight on a5, not the bishop behind it.
+        let fen = "7k/8/b7/n7/8/8/R7/7K w - - 0 1";
         let view = KingView::new(Color::White, 7);
 
         let features = threats_of(fen, Color::White);
 
         let knight_a5 = threat_index(Color::White, view, Color::Black, PieceKind::Knight, 32);
-        assert!(features.contains(&knight_a5), "{features:?}");
-        let queen_a6 = threat_index(Color::White, view, Color::Black, PieceKind::Queen, 40);
-        assert!(!features.contains(&queen_a6), "{features:?}");
+        assert_eq!(features, [knight_a5]);
+    }
+
+    #[test]
+    fn a_king_never_hangs() {
+        // The black rook on e8 checks the white king on e1, which nothing defends.
+        let fen = "k3r3/8/8/8/8/8/8/4K3 w - - 0 1";
+
+        let features = threats_of(fen, Color::White);
+
+        assert_eq!(features, []);
     }
 
     #[test]
