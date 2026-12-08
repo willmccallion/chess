@@ -1,6 +1,6 @@
 use crate::elo::{elo_error_95, elo_of};
 use crate::game_runner::{
-    EngineResult, GameClock, GameConfig, GameEndReason, GameOutcome, StartPosition, Wdl, play_game,
+    GameClock, GameConfig, GameEndReason, GameOutcome, Outcome, StartPosition, Wdl, play_game,
 };
 use crate::sprt::{PairScore, Pentanomial, SprtConfig, SprtDecision};
 use crate::types::{Color, START_FEN};
@@ -99,7 +99,7 @@ impl Standings {
     /// Counts game `game_idx`, played by engine 1 as `e1_color`; returns true
     /// when it completes a pair.
     fn record(&mut self, outcome: &GameOutcome, e1_color: Color, game_idx: usize) -> bool {
-        let e1_result = EngineResult::of(outcome.result, e1_color);
+        let e1_result = Outcome::of(outcome.result, e1_color);
         self.e1.add(e1_result);
         match e1_color {
             Color::White => self.e1_as_white.add(e1_result),
@@ -683,14 +683,14 @@ mod tests {
 
     #[test]
     fn a_game_result_reads_from_each_engines_side() {
-        use EngineResult::{Draw, Loss, Win};
+        use Outcome::{Draw, Loss, Win};
         let results = [
-            EngineResult::of(GameResult::WhiteWin, Color::White),
-            EngineResult::of(GameResult::WhiteWin, Color::Black),
-            EngineResult::of(GameResult::BlackWin, Color::White),
-            EngineResult::of(GameResult::BlackWin, Color::Black),
-            EngineResult::of(GameResult::Draw, Color::White),
-            EngineResult::of(GameResult::Draw, Color::Black),
+            Outcome::of(GameResult::WhiteWin, Color::White),
+            Outcome::of(GameResult::WhiteWin, Color::Black),
+            Outcome::of(GameResult::BlackWin, Color::White),
+            Outcome::of(GameResult::BlackWin, Color::Black),
+            Outcome::of(GameResult::Draw, Color::White),
+            Outcome::of(GameResult::Draw, Color::Black),
         ];
 
         assert_eq!(results, [Win, Loss, Loss, Win, Draw, Draw]);

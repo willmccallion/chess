@@ -11,7 +11,7 @@ use super::review::AnalysedPosition;
 use super::srs::UnixTime;
 use crate::board::Board;
 use crate::fen::FenError;
-use crate::game_runner::{GameEndReason, GameResult};
+use crate::game_runner::{GameEndReason, GameResult, Outcome};
 use crate::search::Score;
 use crate::types::{Centipawns, Color, Move};
 use crate::uci_io::{format_uci, parse_uci_move};
@@ -119,15 +119,8 @@ impl GameRecord {
     }
 
     /// The result from your side.
-    pub const fn outcome(&self) -> super::rating::Outcome {
-        use super::rating::Outcome;
-        match (self.result, self.human) {
-            (GameResult::Draw, _) => Outcome::Draw,
-            (GameResult::WhiteWin, Color::White) | (GameResult::BlackWin, Color::Black) => {
-                Outcome::Win
-            }
-            _ => Outcome::Loss,
-        }
+    pub const fn outcome(&self) -> Outcome {
+        Outcome::of(self.result, self.human)
     }
 }
 
