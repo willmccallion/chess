@@ -250,6 +250,22 @@ pub enum Piece {
 }
 
 impl Piece {
+    /// Every piece, White's before Black's.
+    pub const ALL: [Self; 12] = [
+        Self::WP,
+        Self::WN,
+        Self::WB,
+        Self::WR,
+        Self::WQ,
+        Self::WK,
+        Self::BP,
+        Self::BN,
+        Self::BB,
+        Self::BR,
+        Self::BQ,
+        Self::BK,
+    ];
+
     #[inline(always)]
     pub const fn is_empty(self) -> bool {
         matches!(self, Self::Empty)

@@ -1,13 +1,14 @@
 //! Accumulators for every position on the current line, updated lazily from the piece
 //! changes each move records. A side's features depend on where its king is, so a king move
-//! that changes that side's view rebuilds its accumulator from the position instead.
+//! that changes that side's view rebuilds its accumulator instead, from the last accumulator
+//! that side had with the new view and the pieces that have moved since.
 
-use super::network::{Column, KING_BUCKET_LAYOUT, Network, PIECE_SQUARE_INPUTS};
+use super::network::{Column, KING_BUCKET_LAYOUT, KING_BUCKETS, Network, PIECE_SQUARE_INPUTS};
 use crate::eval::simd::update_rows_from;
 use crate::eval::{
     Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView, record_piece_changes,
 };
-use crate::types::{Color, Move, Piece, PieceKind, StackVec};
+use crate::types::{Bitboard, Color, Move, Piece, PieceKind, StackVec};
 
 /// How one side indexes its features: by its king's bucket, on a board mirrored left to
 /// right whenever that king is on files e–h, as bullet's `ChessBucketsMirrored` does.
@@ -50,6 +51,11 @@ impl KingView {
             384
         };
         side + 64 * kind as usize + (relative_square(perspective, square) ^ self.file_flip)
+    }
+
+    /// This view's slot among the `VIEWS` a side can have.
+    const fn index(self) -> usize {
+        2 * (self.bucket_offset / PIECE_SQUARE_INPUTS) + self.file_flip % 2
     }
 }
 
@@ -108,6 +114,9 @@ fn changes_king_view(perspective: Color, changes: &[PieceChange]) -> bool {
     }
 }
 
+/// Every view a side can have: each king bucket, mirrored or not.
+const VIEWS: usize = 2 * KING_BUCKETS;
+
 /// Accumulators of one position, indexed by perspective.
 type Pair = [Column; 2];
 
@@ -128,6 +137,61 @@ fn accumulate<const N: usize>(
         features.adds.as_slice(),
         features.subs.as_slice(),
     );
+}
+
+/// The accumulator one side last rebuilt with one view, and the pieces it summed.
+#[derive(Clone)]
+struct Rebuilt {
+    accumulator: Column,
+    /// Each piece's squares, indexed by `Piece::index`.
+    pieces: [Bitboard; 13],
+}
+
+impl Rebuilt {
+    const fn empty(net: &Network) -> Self {
+        Self {
+            accumulator: net.feature_bias,
+            pieces: [0; 13],
+        }
+    }
+
+    /// Features to add and remove, as seen with `view`, to turn these pieces into `position`'s.
+    fn changes_to(
+        &self,
+        position: PositionView,
+        perspective: Color,
+        view: KingView,
+    ) -> FeatureChanges<MAX_PIECES> {
+        let mut features = FeatureChanges::default();
+        for piece in Piece::ALL {
+            let now = position.piece_bb[piece.index()];
+            let before = self.pieces[piece.index()];
+            for (squares, change) in [
+                (now & !before, Change::Add),
+                (before & !now, Change::Remove),
+            ] {
+                push_features(&mut features, perspective, view, piece, squares, change);
+            }
+        }
+        features
+    }
+}
+
+fn push_features(
+    features: &mut FeatureChanges<MAX_PIECES>,
+    perspective: Color,
+    view: KingView,
+    piece: Piece,
+    mut squares: Bitboard,
+    change: Change,
+) {
+    while squares != 0 {
+        let square = squares.trailing_zeros() as usize;
+        squares &= squares - 1;
+        if let Some(feature) = piece_feature(perspective, view, piece, square) {
+            features.push(feature, change);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -158,6 +222,8 @@ impl Ply {
 pub struct AccumulatorStack {
     plies: Vec<Ply>,
     top: usize,
+    /// The last rebuild with each view, indexed by perspective then `KingView::index`.
+    rebuilt: Box<[[Option<Rebuilt>; VIEWS]; 2]>,
 }
 
 /// A copy rooted at the current position, without the line that led to it: a search never
@@ -167,6 +233,7 @@ impl Clone for AccumulatorStack {
         Self {
             plies: vec![self.plies[self.top].clone()],
             top: 0,
+            rebuilt: self.rebuilt.clone(),
         }
     }
 }
@@ -182,6 +249,7 @@ impl AccumulatorStack {
         Self {
             plies: vec![Ply::new()],
             top: 0,
+            rebuilt: Box::new([const { [const { None }; VIEWS] }; 2]),
         }
     }
 
@@ -269,18 +337,19 @@ impl AccumulatorStack {
 
     fn rebuild_top(&mut self, net: &Network, position: PositionView, perspective: Color) {
         let side = perspective as usize;
-        let mut features = FeatureChanges::<MAX_PIECES>::default();
-        for feature in active_features(position, perspective) {
-            features.push(feature, Change::Add);
-        }
+        let view = KingView::of(position, perspective);
+        let rebuilt = self.rebuilt[side][view.index()].get_or_insert_with(|| Rebuilt::empty(net));
+        let features = rebuilt.changes_to(position, perspective, view);
         let ply = &mut self.plies[self.top];
         accumulate(
             net,
-            &net.feature_bias,
+            &rebuilt.accumulator,
             &features,
             &mut ply.accumulators[side],
         );
-        ply.views[side] = KingView::of(position, perspective);
+        rebuilt.accumulator = ply.accumulators[side];
+        rebuilt.pieces = *position.piece_bb;
+        ply.views[side] = view;
         ply.computed[side] = true;
     }
 }

@@ -255,6 +255,21 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_state_evaluates_an_unrelated_position_as_a_fresh_one_does() {
+        let net = random_net();
+        let first = Board::from_fen("4k3/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQ - 0 1").unwrap();
+        // Kings on the same half as before, so the rebuild starts from the first position.
+        let second = Board::from_fen("1q4k1/5ppp/8/8/3n4/8/5PPP/2R3K1 b - - 0 1").unwrap();
+        let mut state = net.new_state();
+        net.evaluate(&mut state, first.position_view());
+
+        state.reset();
+        let reused = net.evaluate(&mut state, second.position_view());
+
+        assert_eq!(reused, refreshed_eval(&net, &second));
+    }
+
+    #[test]
     fn unmade_moves_return_to_the_earlier_evaluation() {
         let net = random_net();
         let mut board =
