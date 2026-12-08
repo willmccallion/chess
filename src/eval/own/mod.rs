@@ -133,18 +133,25 @@ mod tests {
         let white_pawn_e2 =
             feature_index(Color::White, white_view, Color::White, PieceKind::Pawn, 12);
 
-        // e1 folds onto d1, bucket 1 of the layout; e2 mirrors onto d2.
-        assert_eq!(white_pawn_e2, 768 + 11);
+        // e1 folds onto d1, the layout's fourth entry; e2 mirrors onto d2.
+        assert_eq!(
+            white_pawn_e2,
+            PIECE_SQUARE_INPUTS * KING_BUCKET_LAYOUT[3] + 11
+        );
         assert_eq!(KingView::new(Color::Black, e8), white_view);
     }
 
     #[test]
-    fn a_king_beyond_the_second_rank_uses_the_last_bucket() {
-        let view = KingView::new(Color::White, 16);
+    fn a_king_on_the_third_rank_uses_that_squares_bucket() {
+        let a3 = 16;
+        let view = KingView::new(Color::White, a3);
 
         let white_pawn_a2 = feature_index(Color::White, view, Color::White, PieceKind::Pawn, 8);
 
-        assert_eq!(white_pawn_a2, 3 * 768 + 8);
+        assert_eq!(
+            white_pawn_a2,
+            PIECE_SQUARE_INPUTS * KING_BUCKET_LAYOUT[8] + 8
+        );
     }
 
     #[test]
