@@ -1,5 +1,5 @@
 //! Our own network, trained with bullet on the engine's self-play games: a
-//! `(768 → 128)×2 → 1` perspective network with `SCReLU` and one output layer per band of
+//! `(768 → 256)×2 → 1` perspective network with `SCReLU` and one output layer per band of
 //! piece counts, loaded from a file at runtime.
 
 mod accumulator;
