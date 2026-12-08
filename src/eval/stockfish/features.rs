@@ -217,13 +217,9 @@ pub fn attacks_from(piece: SfPiece, from: usize, occupied: Bitboard) -> Bitboard
     }
 }
 
-pub const fn king_square(position: PositionView, color: Color) -> usize {
-    position.piece_bb[Piece::from_kind(PieceKind::King, color).index()].trailing_zeros() as usize
-}
-
 /// Every active `HalfKAv2_hm` feature of `perspective`.
 pub fn active_psq_features(position: PositionView, perspective: Color, out: &mut Vec<usize>) {
-    let king_sq = king_square(position, perspective);
+    let king_sq = position.king_square(perspective);
     let mut occupied = position.occupied;
     while occupied != 0 {
         let sq = occupied.trailing_zeros() as usize;
@@ -236,7 +232,7 @@ pub fn active_psq_features(position: PositionView, perspective: Color, out: &mut
 
 /// Every active `FullThreats` feature of `perspective`.
 pub fn active_threat_features(position: PositionView, perspective: Color, out: &mut Vec<usize>) {
-    let king_sq = king_square(position, perspective);
+    let king_sq = position.king_square(perspective);
     let occupied = position.occupied;
     let mut pieces = occupied;
     while pieces != 0 {
