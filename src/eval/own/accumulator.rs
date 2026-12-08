@@ -31,8 +31,25 @@ impl KingView {
         }
     }
 
-    const fn of(position: PositionView, perspective: Color) -> Self {
+    pub(super) const fn of(position: PositionView, perspective: Color) -> Self {
         Self::new(perspective, position.king_square(perspective))
+    }
+
+    /// `owner`'s `kind` on `square` within one block of piece-square inputs: the
+    /// perspective's own pieces first, ranks flipped for Black and files for a mirrored view.
+    pub(super) const fn mirrored_feature(
+        self,
+        perspective: Color,
+        owner: Color,
+        kind: PieceKind,
+        square: usize,
+    ) -> usize {
+        let side = if owner as usize == perspective as usize {
+            0
+        } else {
+            384
+        };
+        side + 64 * kind as usize + (relative_square(perspective, square) ^ self.file_flip)
     }
 }
 
@@ -53,15 +70,7 @@ pub(super) const fn feature_index(
     kind: PieceKind,
     square: usize,
 ) -> usize {
-    let side = if owner as usize == perspective as usize {
-        0
-    } else {
-        384
-    };
-    view.bucket_offset
-        + side
-        + 64 * kind as usize
-        + (relative_square(perspective, square) ^ view.file_flip)
+    view.bucket_offset + view.mirrored_feature(perspective, owner, kind, square)
 }
 
 fn piece_feature(perspective: Color, view: KingView, piece: Piece, square: usize) -> Option<usize> {
