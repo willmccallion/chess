@@ -8,21 +8,12 @@ use std::path::Path;
 
 /// Piece-square inputs per king bucket: own and enemy halves of 6 piece kinds × 64 squares.
 pub const PIECE_SQUARE_INPUTS: usize = 768;
-/// Each side's king square to its input bucket.
+/// Each side's king square to its input bucket, for files a–d, rank 1 first; the board is
+/// mirrored when the king is on e–h.
 ///
-/// Files a–d only, rank 1 first; the board is mirrored when the king is on e–h. The
-/// buckets are the corners and centre of the back rank, the second rank, and the rest.
-#[rustfmt::skip]
-pub const KING_BUCKET_LAYOUT: [usize; 32] = [
-    0, 0, 1, 1,
-    2, 2, 2, 2,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-];
+/// One bucket for now: mirroring alone helped on 59M positions (held-out loss 0.03548
+/// against 0.03563), while four buckets overfit (0.03726).
+pub const KING_BUCKET_LAYOUT: [usize; 32] = [0; 32];
 pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
 pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS;
 /// Width of each perspective's accumulator.
