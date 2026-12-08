@@ -1,17 +1,18 @@
 //! The engine must index its network's inputs exactly as bullet did when training it.
 
 use bullet::game::formats::bulletformat::ChessBoard;
-use bullet::game::inputs::{ChessBucketsMirrored, SparseInputType};
+use bullet::game::inputs::SparseInputType;
 use chess::board::Board;
-use chess::eval::own::{KING_BUCKET_LAYOUT, active_features};
+use chess::eval::own::{active_features, active_threats};
 use chess::types::MoveList;
+use chess_trainer::PiecesAndThreats;
 
 /// Bullet's (side to move, other side) features for `board`, read the way training reads them.
 fn bullet_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
     let line = format!("{} | 0 | 0.5", board.to_fen());
     let position: ChessBoard = line.parse().unwrap();
     let (mut stm, mut ntm) = (Vec::new(), Vec::new());
-    ChessBucketsMirrored::new(KING_BUCKET_LAYOUT).map_features(&position, |us, them| {
+    PiecesAndThreats::default().map_features(&position, |us, them| {
         stm.push(us);
         ntm.push(them);
     });
@@ -22,8 +23,10 @@ fn bullet_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
 
 fn engine_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
     let sorted = |perspective| {
-        let mut features: Vec<usize> =
-            active_features(board.position_view(), perspective).collect();
+        let position = board.position_view();
+        let mut features: Vec<usize> = active_features(position, perspective)
+            .chain(active_threats(position, perspective).as_slice().to_vec())
+            .collect();
         features.sort_unstable();
         features
     };

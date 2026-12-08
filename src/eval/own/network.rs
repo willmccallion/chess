@@ -1,6 +1,7 @@
 //! The network's weights, read from the `quantised.bin` a bullet checkpoint saves, and its
 //! output layer.
 
+use super::threats::THREAT_INPUTS;
 use crate::eval::simd::screlu_dot;
 use crate::types::Centipawns;
 use std::fmt;
@@ -15,7 +16,8 @@ pub const PIECE_SQUARE_INPUTS: usize = 768;
 /// against 0.03563), while four buckets overfit (0.03726).
 pub const KING_BUCKET_LAYOUT: [usize; 32] = [0; 32];
 pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
-pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS;
+/// Every king bucket's piece inputs, then the threat inputs.
+pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS + THREAT_INPUTS;
 /// Width of each perspective's accumulator.
 pub const HIDDEN: usize = 128;
 /// Output layers, one per band of piece counts.
@@ -30,17 +32,19 @@ const QB_I32: i32 = QB as i32;
 /// network's centipawns match Stockfish 18's, which the search's margins were tuned for.
 pub const EVAL_SCALE: i32 = 115;
 
-/// Bullet clips every weight to ±1.98, so quantised weights stay within ±2 × their factor.
-const MAX_FEATURE_WEIGHT: i32 = 2 * QA_I32;
+/// The trainer clips input weights to ±0.99, so they quantise within ±QA.
+const MAX_FEATURE_WEIGHT: i32 = QA_I32;
+/// Bullet clips other weights to ±1.98, so they quantise within ±2 × their factor.
+const MAX_BIAS_WEIGHT: i32 = 2 * QA_I32;
 const MAX_OUTPUT_WEIGHT: i32 = 2 * QB_I32;
-/// Most pieces on a board, hence most active features per perspective.
-const MAX_ACTIVE_FEATURES: i32 = 32;
+/// Most pieces on a board, each with its piece input and at most one threat input.
+const MAX_ACTIVE_FEATURES: i32 = 2 * 32;
 /// Keeps evaluations clear of the search's mate scores, which start near 22 000 cp.
 const MAX_EVAL_CP: i32 = 20_000;
 
 // The bias, every active feature and one feature added before its removal.
 const _: () = assert!(
-    (MAX_ACTIVE_FEATURES + 2) * MAX_FEATURE_WEIGHT <= i16::MAX as i32,
+    MAX_BIAS_WEIGHT + (MAX_ACTIVE_FEATURES + 2) * MAX_FEATURE_WEIGHT <= i16::MAX as i32,
     "the accumulator can overflow i16"
 );
 const _: () = assert!(
@@ -192,7 +196,7 @@ impl Network {
         let feature_weights = (0..INPUTS * HIDDEN)
             .map(|_| values.next_bounded("feature", MAX_FEATURE_WEIGHT))
             .collect::<Result<_, _>>()?;
-        let feature_bias = values.column("feature bias", MAX_FEATURE_WEIGHT)?;
+        let feature_bias = values.column("feature bias", MAX_BIAS_WEIGHT)?;
         // Bullet writes every bucket's weights, bucket by bucket, before any bias.
         let output_weights = (0..OUTPUT_BUCKETS)
             .map(|_| {

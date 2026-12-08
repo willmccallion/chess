@@ -4,6 +4,7 @@
 
 mod accumulator;
 mod network;
+mod threats;
 mod validation;
 
 pub use accumulator::{AccumulatorStack, active_features};
@@ -11,6 +12,7 @@ pub use network::{
     EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, NetLoadError, Network,
     OUTPUT_BUCKETS, OutputBucket, PIECE_SQUARE_INPUTS, QA, QB,
 };
+pub use threats::{MAX_THREATS, THREAT_INPUTS, THREAT_OFFSET, active_threats, attacks};
 pub use validation::{WdlShare, position_loss};
 
 use super::{Evaluator, IncrementalState, NetCache, PositionView};
@@ -57,7 +59,9 @@ impl Evaluator for Network {
 
     fn evaluate(&self, state: &mut AccumulatorStack, position: PositionView) -> Centipawns {
         let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
-        let [white, black] = state.current(self, position);
+        let mut sums = [network::Column::ZERO; 2];
+        threats::add_threats(self, position, state.current(self, position), &mut sums);
+        let [white, black] = &sums;
         match position.turn {
             Color::White => self.output(white, black, bucket),
             Color::Black => self.output(black, white, bucket),
@@ -213,8 +217,11 @@ mod tests {
         let cp = refreshed_eval(&net, &crowded);
 
         let summed = [Color::White, Color::Black].map(|perspective| {
+            let position = crowded.position_view();
+            let threats = active_threats(position, perspective);
             let mut column = net.feature_bias;
-            for feature in active_features(crowded.position_view(), perspective) {
+            for feature in active_features(position, perspective).chain(threats.as_slice().to_vec())
+            {
                 let row = &net.feature_weights()[feature * HIDDEN..(feature + 1) * HIDDEN];
                 for (value, &weight) in column.0.iter_mut().zip(row) {
                     *value = value.wrapping_add(weight);
