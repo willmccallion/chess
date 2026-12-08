@@ -10,6 +10,8 @@ use std::path::Path;
 pub const INPUTS: usize = 768;
 /// Width of each perspective's accumulator.
 pub const HIDDEN: usize = 128;
+/// Output layers, one per band of piece counts.
+pub const OUTPUT_BUCKETS: usize = 8;
 /// Quantisation of the first layer's weights and biases.
 pub const QA: i16 = 255;
 /// Quantisation of the output weights.
@@ -42,7 +44,7 @@ const _: () = assert!(
     "a clipped activation times an output weight can overflow i16"
 );
 
-const WEIGHT_COUNT: usize = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
+const WEIGHT_COUNT: usize = INPUTS * HIDDEN + HIDDEN + OUTPUT_BUCKETS * 2 * HIDDEN + OUTPUT_BUCKETS;
 /// Bullet pads the quantised file to a multiple of 64 bytes.
 const FILE_BYTES: usize = (WEIGHT_COUNT * 2).div_ceil(64) * 64;
 
@@ -55,20 +57,46 @@ impl Column {
     pub const ZERO: Self = Self([0; HIDDEN]);
 }
 
+/// Which output layer evaluates a position, chosen by its piece count as bullet's
+/// `MaterialCount` chooses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputBucket(usize);
+
+impl OutputBucket {
+    /// Piece counts per bucket, so 32 pieces span them all.
+    const PIECES_PER_BUCKET: u32 = 32_u32.div_ceil(OUTPUT_BUCKETS as u32);
+
+    /// The bucket for a position with `pieces` on the board, kings included. Positions with
+    /// more pieces than a game can have share the last bucket.
+    pub fn for_pieces(pieces: u32) -> Self {
+        let bucket = pieces.saturating_sub(2) / Self::PIECES_PER_BUCKET;
+        Self((bucket as usize).min(OUTPUT_BUCKETS - 1))
+    }
+
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// One bucket's output layer.
+struct OutputLayer {
+    /// Weights for the side to move's accumulator, then the other side's.
+    weights: [Column; 2],
+    bias: i32,
+}
+
 pub struct Network {
     /// What each input feature adds to an accumulator: `HIDDEN` values per feature, in
     /// feature order.
     feature_weights: Box<[i16]>,
     pub(super) feature_bias: Column,
-    /// Output weights for the side to move's accumulator, then the other side's.
-    output_weights: [Column; 2],
-    output_bias: i32,
+    output_layers: Box<[OutputLayer]>,
 }
 
 #[derive(Debug)]
 pub enum NetLoadError {
     Io(std::io::Error),
-    /// The file is not a quantised `(768 → 128)×2 → 1` network.
+    /// The file is not a quantised network of this build's architecture.
     WrongSize {
         expected: usize,
         found: usize,
@@ -86,7 +114,7 @@ impl fmt::Display for NetLoadError {
             Self::Io(e) => write!(f, "{e}"),
             Self::WrongSize { expected, found } => write!(
                 f,
-                "expected a {expected}-byte quantised (768 -> {HIDDEN})x2 -> 1 network, found {found} bytes"
+                "expected a {expected}-byte quantised (768 -> {HIDDEN})x2 -> {OUTPUT_BUCKETS} network, found {found} bytes"
             ),
             Self::WeightOutOfRange { layer, value } => write!(
                 f,
@@ -145,16 +173,29 @@ impl Network {
             .map(|_| values.next_bounded("feature", MAX_FEATURE_WEIGHT))
             .collect::<Result<_, _>>()?;
         let feature_bias = values.column("feature bias", MAX_FEATURE_WEIGHT)?;
-        let output_weights = [
-            values.column("output", MAX_OUTPUT_WEIGHT)?,
-            values.column("output", MAX_OUTPUT_WEIGHT)?,
-        ];
-        let output_bias = values.next_bounded("output bias", MAX_OUTPUT_WEIGHT * QA_I32)?;
+        // Bullet writes every bucket's weights, bucket by bucket, before any bias.
+        let output_weights = (0..OUTPUT_BUCKETS)
+            .map(|_| {
+                Ok([
+                    values.column("output", MAX_OUTPUT_WEIGHT)?,
+                    values.column("output", MAX_OUTPUT_WEIGHT)?,
+                ])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_layers = output_weights
+            .into_iter()
+            .map(|weights| {
+                let bias = values.next_bounded("output bias", MAX_OUTPUT_WEIGHT * QA_I32)?;
+                Ok(OutputLayer {
+                    weights,
+                    bias: i32::from(bias),
+                })
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             feature_weights,
             feature_bias,
-            output_weights,
-            output_bias: i32::from(output_bias),
+            output_layers,
         })
     }
 
@@ -163,10 +204,11 @@ impl Network {
     }
 
     /// Centipawns for the side to move, from its accumulator and the other side's.
-    pub fn output(&self, us: &Column, them: &Column) -> Centipawns {
-        let sum = screlu_dot(&us.0, &self.output_weights[0].0, QA)
-            + screlu_dot(&them.0, &self.output_weights[1].0, QA);
-        let output = i64::from(sum / QA_I32 + self.output_bias);
+    pub fn output(&self, us: &Column, them: &Column, bucket: OutputBucket) -> Centipawns {
+        let layer = &self.output_layers[bucket.index()];
+        let sum = screlu_dot(&us.0, &layer.weights[0].0, QA)
+            + screlu_dot(&them.0, &layer.weights[1].0, QA);
+        let output = i64::from(sum / QA_I32 + layer.bias);
         let cp = output * i64::from(EVAL_SCALE) / i64::from(QA_I32 * QB_I32);
         Centipawns::new(cp.clamp(-i64::from(MAX_EVAL_CP), i64::from(MAX_EVAL_CP)) as i32)
     }
@@ -180,16 +222,18 @@ pub(super) mod tests {
     pub fn net_bytes(
         feature: impl Fn(usize, usize) -> i16,
         bias: impl Fn(usize) -> i16,
-        output: impl Fn(usize) -> i16,
-        output_bias: i16,
+        output: impl Fn(usize, usize) -> i16,
+        output_bias: impl Fn(usize) -> i16,
     ) -> Vec<u8> {
         let mut values = Vec::with_capacity(WEIGHT_COUNT);
         for input in 0..INPUTS {
             values.extend((0..HIDDEN).map(|h| feature(input, h)));
         }
         values.extend((0..HIDDEN).map(bias));
-        values.extend((0..2 * HIDDEN).map(output));
-        values.push(output_bias);
+        for bucket in 0..OUTPUT_BUCKETS {
+            values.extend((0..2 * HIDDEN).map(|h| output(bucket, h)));
+        }
+        values.extend((0..OUTPUT_BUCKETS).map(output_bias));
         let mut bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         bytes.resize(FILE_BYTES, 0);
         bytes
@@ -197,7 +241,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_file_of_the_wrong_size_is_rejected() {
-        let mut bytes = net_bytes(|_, _| 0, |_| 0, |_| 0, 0);
+        let mut bytes = net_bytes(|_, _| 0, |_| 0, |_, _| 0, |_| 0);
         bytes.truncate(FILE_BYTES - 64);
 
         let result = Network::from_bytes(&bytes);
@@ -207,7 +251,12 @@ pub(super) mod tests {
 
     #[test]
     fn weights_beyond_the_clipping_range_are_rejected() {
-        let bytes = net_bytes(|input, _| if input == 5 { 600 } else { 0 }, |_| 0, |_| 0, 0);
+        let bytes = net_bytes(
+            |input, _| if input == 5 { 600 } else { 0 },
+            |_| 0,
+            |_, _| 0,
+            |_| 0,
+        );
 
         let result = Network::from_bytes(&bytes);
 
@@ -217,10 +266,23 @@ pub(super) mod tests {
         ));
     }
 
+    const BUCKET: usize = 5;
+
+    /// Bucket `BUCKET` has output weights 64 on our side and -32 on theirs and bias 1000;
+    /// every other bucket is zero.
+    fn net_with_one_live_bucket() -> Network {
+        let output = |bucket, h| match (bucket, h < HIDDEN) {
+            (BUCKET, true) => 64,
+            (BUCKET, false) => -32,
+            _ => 0,
+        };
+        let output_bias = |bucket| if bucket == BUCKET { 1000 } else { 0 };
+        Network::from_bytes(&net_bytes(|_, _| 0, |_| 0, output, output_bias)).unwrap()
+    }
+
     #[test]
     fn the_output_follows_bullets_quantised_inference() {
-        let bytes = net_bytes(|_, _| 0, |_| 0, |h| if h < HIDDEN { 64 } else { -32 }, 1000);
-        let net = Network::from_bytes(&bytes).unwrap();
+        let net = net_with_one_live_bucket();
         let mut us = Column::ZERO;
         let mut them = Column::ZERO;
         us.0[0] = 255;
@@ -228,10 +290,37 @@ pub(super) mod tests {
         us.0[2] = -40;
         them.0[0] = 100;
 
-        let cp = net.output(&us, &them);
+        let cp = net.output(&us, &them, OutputBucket(BUCKET));
 
         let sum = 2 * 255 * 255 * 64 - 100 * 100 * 32;
         let expected = (sum / QA_I32 + 1000) * EVAL_SCALE / (QA_I32 * QB_I32);
         assert_eq!(cp, Centipawns::new(expected));
+    }
+
+    #[test]
+    fn each_bucket_uses_its_own_weights_and_bias() {
+        let net = net_with_one_live_bucket();
+        let mut us = Column::ZERO;
+        us.0[0] = 255;
+
+        let live = net.output(&us, &Column::ZERO, OutputBucket(BUCKET));
+        let other = net.output(&us, &Column::ZERO, OutputBucket(BUCKET - 1));
+
+        assert_ne!(live, Centipawns::ZERO);
+        assert_eq!(other, Centipawns::ZERO);
+    }
+
+    #[test]
+    fn buckets_split_piece_counts_as_bullets_material_count_does() {
+        let buckets: Vec<usize> = [2, 5, 6, 17, 29, 32]
+            .map(|pieces| OutputBucket::for_pieces(pieces).index())
+            .to_vec();
+
+        assert_eq!(buckets, [0, 0, 1, 3, 6, 7]);
+    }
+
+    #[test]
+    fn more_pieces_than_a_game_allows_use_the_last_bucket() {
+        assert_eq!(OutputBucket::for_pieces(64).index(), OUTPUT_BUCKETS - 1);
     }
 }

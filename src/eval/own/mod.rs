@@ -1,12 +1,15 @@
 //! Our own network, trained with bullet on the engine's self-play games: a
-//! `(768 → 128)×2 → 1` perspective network with `SCReLU`, loaded from a file at runtime.
+//! `(768 → 128)×2 → 1` perspective network with `SCReLU` and one output layer per band of
+//! piece counts, loaded from a file at runtime.
 
 mod accumulator;
 mod network;
 mod validation;
 
 pub use accumulator::{AccumulatorStack, active_features};
-pub use network::{EVAL_SCALE, HIDDEN, INPUTS, NetLoadError, Network, QA, QB};
+pub use network::{
+    EVAL_SCALE, HIDDEN, INPUTS, NetLoadError, Network, OUTPUT_BUCKETS, OutputBucket, QA, QB,
+};
 pub use validation::{WdlShare, position_loss};
 
 use super::{Evaluator, IncrementalState, NetCache, PositionView};
@@ -52,10 +55,11 @@ impl Evaluator for Network {
     }
 
     fn evaluate(&self, state: &mut AccumulatorStack, position: PositionView) -> Centipawns {
+        let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
         let [white, black] = state.current(self, position);
         match position.turn {
-            Color::White => self.output(white, black),
-            Color::Black => self.output(black, white),
+            Color::White => self.output(white, black, bucket),
+            Color::Black => self.output(black, white, bucket),
         }
     }
 }
@@ -89,7 +93,12 @@ mod tests {
     /// A network with small pseudo-random weights, so every feature matters.
     fn random_net() -> Network {
         let weight = |a: usize, b: usize| ((a * 7919 + b * 104_729) % 61) as i16 - 30;
-        let bytes = net_bytes(weight, |h| weight(h, 3), |h| weight(h, 11), 500);
+        let bytes = net_bytes(
+            weight,
+            |h| weight(h, 3),
+            |bucket, h| weight(h, 11 + bucket),
+            |bucket| 500 - 40 * bucket as i16,
+        );
         Network::from_bytes(&bytes).unwrap()
     }
 
@@ -178,7 +187,8 @@ mod tests {
             }
             column
         });
-        assert_eq!(cp, net.output(&summed[0], &summed[1]));
+        let bucket = OutputBucket::for_pieces(crowded.position_view().occupied.count_ones());
+        assert_eq!(cp, net.output(&summed[0], &summed[1], bucket));
     }
 
     #[test]
