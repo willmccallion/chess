@@ -13,8 +13,8 @@ use std::fmt;
 pub struct WdlShare(f32);
 
 impl WdlShare {
-    /// The trainer's default.
-    pub const DEFAULT: Self = Self(0.75);
+    /// The trainer's default. On 131M positions 0.4 beat 0.25, 0.6 and 0.75 in self-play.
+    pub const DEFAULT: Self = Self(0.4);
 
     /// `None` unless `share` is within 0..=1.
     pub fn new(share: f32) -> Option<Self> {
