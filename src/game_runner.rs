@@ -12,6 +12,23 @@ pub enum GameResult {
     Draw,
 }
 
+impl GameResult {
+    /// The result as PGN writes it.
+    pub const fn pgn_token(self) -> &'static str {
+        match self {
+            Self::WhiteWin => "1-0",
+            Self::BlackWin => "0-1",
+            Self::Draw => "1/2-1/2",
+        }
+    }
+
+    pub fn from_pgn_token(token: &str) -> Option<Self> {
+        [Self::WhiteWin, Self::BlackWin, Self::Draw]
+            .into_iter()
+            .find(|result| result.pgn_token() == token)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GameEndReason {
     Checkmate,
@@ -318,6 +335,19 @@ impl<'a> Game<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pgn_tokens_read_back_as_the_same_result() {
+        for result in [GameResult::WhiteWin, GameResult::BlackWin, GameResult::Draw] {
+            assert_eq!(GameResult::from_pgn_token(result.pgn_token()), Some(result));
+        }
+    }
+
+    #[test]
+    fn an_unknown_pgn_token_is_not_a_result() {
+        assert_eq!(GameResult::from_pgn_token("*"), None);
+        assert_eq!(GameResult::from_pgn_token("1/2"), None);
+    }
 
     fn outcome_of(fen: &str) -> Option<(GameResult, GameEndReason)> {
         position_outcome(&Board::from_fen(fen).unwrap())

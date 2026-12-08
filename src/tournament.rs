@@ -1,7 +1,6 @@
 use crate::elo::{elo_error_95, elo_of};
 use crate::game_runner::{
-    EngineResult, GameClock, GameConfig, GameEndReason, GameOutcome, GameResult, StartPosition,
-    Wdl, play_game,
+    EngineResult, GameClock, GameConfig, GameEndReason, GameOutcome, StartPosition, Wdl, play_game,
 };
 use crate::sprt::{PairScore, Pentanomial, SprtConfig, SprtDecision};
 use crate::types::{Color, START_FEN};
@@ -536,11 +535,7 @@ fn print_game_line(
         Color::White => (e1_name, e2_name),
         Color::Black => (e2_name, e1_name),
     };
-    let result_str = match outcome.result {
-        GameResult::WhiteWin => "1-0",
-        GameResult::BlackWin => "0-1",
-        GameResult::Draw => "1/2-1/2",
-    };
+    let result_str = outcome.result.pgn_token();
     println!(
         "Game {:>3}/{}: {} vs {} -> {} ({}, {} plies)  [{} {:.1} - {:.1} {}] [{}]",
         standings.completed(),
@@ -609,6 +604,7 @@ fn start_engines(config: &TournamentConfig) -> Result<(UciEngine, UciEngine), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game_runner::GameResult;
     use crate::time::Millis;
 
     const OPENING_A: &str = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
