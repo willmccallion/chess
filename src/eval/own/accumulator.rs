@@ -1,17 +1,54 @@
 //! Accumulators for every position on the current line, updated lazily from the piece
-//! changes each move records.
+//! changes each move records. A side's features depend on where its king is, so a king move
+//! that changes that side's view rebuilds its accumulator from the position instead.
 
-use super::network::{Column, Network};
+use super::network::{Column, KING_BUCKET_LAYOUT, Network, PIECE_SQUARE_INPUTS};
 use crate::eval::simd::update_rows_from;
 use crate::eval::{
     Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView, record_piece_changes,
 };
 use crate::types::{Color, Move, Piece, PieceKind, StackVec};
 
-/// Bullet's `Chess768` index of `owner`'s `kind` on `square`, seen from `perspective`:
-/// the perspective's own pieces first, ranks flipped for Black.
+/// How one side indexes its features: by its king's bucket, on a board mirrored left to
+/// right whenever that king is on files e–h, as bullet's `ChessBucketsMirrored` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KingView {
+    bucket_offset: usize,
+    file_flip: usize,
+}
+
+impl KingView {
+    const MIRROR: usize = 0b111;
+
+    pub(super) const fn new(perspective: Color, king_square: usize) -> Self {
+        let square = relative_square(perspective, king_square);
+        let file = square % 8;
+        let is_mirrored = file > 3;
+        let folded_file = if is_mirrored { 7 - file } else { file };
+        Self {
+            bucket_offset: PIECE_SQUARE_INPUTS * KING_BUCKET_LAYOUT[square / 8 * 4 + folded_file],
+            file_flip: if is_mirrored { Self::MIRROR } else { 0 },
+        }
+    }
+
+    const fn of(position: PositionView, perspective: Color) -> Self {
+        Self::new(perspective, position.king_square(perspective))
+    }
+}
+
+/// `square` seen from `perspective`: ranks flipped for Black.
+const fn relative_square(perspective: Color, square: usize) -> usize {
+    match perspective {
+        Color::White => square,
+        Color::Black => square ^ 0b11_1000,
+    }
+}
+
+/// Bullet's index of `owner`'s `kind` on `square`, seen from `perspective` with `view`: the
+/// king's bucket, then the perspective's own pieces before the other side's.
 pub(super) const fn feature_index(
     perspective: Color,
+    view: KingView,
     owner: Color,
     kind: PieceKind,
     square: usize,
@@ -21,16 +58,16 @@ pub(super) const fn feature_index(
     } else {
         384
     };
-    let relative_square = match perspective {
-        Color::White => square,
-        Color::Black => square ^ 0b11_1000,
-    };
-    side + 64 * kind as usize + relative_square
+    view.bucket_offset
+        + side
+        + 64 * kind as usize
+        + (relative_square(perspective, square) ^ view.file_flip)
 }
 
-fn piece_feature(perspective: Color, piece: Piece, square: usize) -> Option<usize> {
+fn piece_feature(perspective: Color, view: KingView, piece: Piece, square: usize) -> Option<usize> {
     Some(feature_index(
         perspective,
+        view,
         piece.color()?,
         piece.kind()?,
         square,
@@ -39,7 +76,27 @@ fn piece_feature(perspective: Color, piece: Piece, square: usize) -> Option<usiz
 
 /// Features active in `position` from `perspective`.
 pub fn active_features(position: PositionView, perspective: Color) -> impl Iterator<Item = usize> {
-    (0..64).filter_map(move |square| piece_feature(perspective, position.piece_on[square], square))
+    let view = KingView::of(position, perspective);
+    (0..64).filter_map(move |square| {
+        piece_feature(perspective, view, position.piece_on[square], square)
+    })
+}
+
+/// Whether `changes` move `perspective`'s king to a square it views the board differently from.
+fn changes_king_view(perspective: Color, changes: &[PieceChange]) -> bool {
+    let king = Piece::from_kind(PieceKind::King, perspective);
+    let king_square = |action| {
+        changes
+            .iter()
+            .find(|change| change.piece == king && change.action == action)
+            .map(|change| change.sq)
+    };
+    match (king_square(Change::Remove), king_square(Change::Add)) {
+        (Some(from), Some(to)) => {
+            KingView::new(perspective, from) != KingView::new(perspective, to)
+        }
+        _ => false,
+    }
 }
 
 /// Accumulators of one position, indexed by perspective.
@@ -47,36 +104,6 @@ type Pair = [Column; 2];
 
 /// A FEN can hold more pieces than a game, but never more than one per square.
 const MAX_PIECES: usize = 64;
-
-// These write into the stack's accumulators: building a pair and returning it compiles
-// to memmove calls that cost more than the updates themselves.
-fn refresh(net: &Network, position: PositionView, pair: &mut Pair) {
-    for perspective in [Color::White, Color::Black] {
-        let mut features = FeatureChanges::<MAX_PIECES>::default();
-        for feature in active_features(position, perspective) {
-            features.push(feature, Change::Add);
-        }
-        accumulate(
-            net,
-            &net.feature_bias,
-            &features,
-            &mut pair[perspective as usize],
-        );
-    }
-}
-
-fn update(net: &Network, parent: &Pair, changes: &[PieceChange], pair: &mut Pair) {
-    for perspective in [Color::White, Color::Black] {
-        let mut features = FeatureChanges::<MAX_PIECE_CHANGES>::default();
-        for change in changes {
-            if let Some(feature) = piece_feature(perspective, change.piece, change.sq) {
-                features.push(feature, change.action);
-            }
-        }
-        let side = perspective as usize;
-        accumulate(net, &parent[side], &features, &mut pair[side]);
-    }
-}
 
 /// `out = base` plus the added features' weights minus the removed ones', in one pass.
 fn accumulate<const N: usize>(
@@ -99,7 +126,12 @@ struct Ply {
     /// What the move into this position changed.
     changes: StackVec<PieceChange, MAX_PIECE_CHANGES>,
     accumulators: Pair,
-    computed: bool,
+    /// The view each accumulator was computed with.
+    views: [KingView; 2],
+    computed: [bool; 2],
+    /// Whether the move into this position changed a side's king view, so that side's
+    /// accumulator cannot be updated from the previous one.
+    rebuilds: [bool; 2],
 }
 
 impl Ply {
@@ -107,7 +139,9 @@ impl Ply {
         Self {
             changes: StackVec::default(),
             accumulators: [Column::ZERO; 2],
-            computed: false,
+            views: [KingView::new(Color::White, 0); 2],
+            computed: [false; 2],
+            rebuilds: [false; 2],
         }
     }
 }
@@ -143,7 +177,7 @@ impl AccumulatorStack {
     /// Forgets the line: the current position becomes an uncomputed root.
     pub fn reset(&mut self) {
         self.top = 0;
-        self.plies[0].computed = false;
+        self.plies[0].computed = [false; 2];
     }
 
     /// Records `m`, about to be made in `before`.
@@ -153,9 +187,11 @@ impl AccumulatorStack {
             self.plies.push(Ply::new());
         }
         let ply = &mut self.plies[self.top];
-        ply.computed = false;
+        ply.computed = [false; 2];
         ply.changes.clear();
         record_piece_changes(before, m, &mut ply.changes);
+        let changes = ply.changes.as_slice();
+        ply.rebuilds = [Color::White, Color::Black].map(|side| changes_king_view(side, changes));
     }
 
     /// Steps back a move. Past the first ply the stack recorded, as on a
@@ -171,33 +207,69 @@ impl AccumulatorStack {
 
     /// Accumulators of the current position, which is `position`.
     pub fn current(&mut self, net: &Network, position: PositionView) -> &Pair {
-        if let Some(base) = self.latest_computed() {
-            self.update_from(net, base);
-        } else {
-            let ply = &mut self.plies[self.top];
-            refresh(net, position, &mut ply.accumulators);
-            ply.computed = true;
+        for perspective in [Color::White, Color::Black] {
+            match self.update_base(perspective) {
+                Some(base) => self.update_from(net, base, perspective),
+                None => self.rebuild_top(net, position, perspective),
+            }
         }
         &self.plies[self.top].accumulators
     }
 
-    fn latest_computed(&self) -> Option<usize> {
-        (0..=self.top)
-            .rev()
-            .find(|&index| self.plies[index].computed)
+    /// The latest ply whose `perspective` accumulator is computed, if every move since can
+    /// be applied to it as an update.
+    fn update_base(&self, perspective: Color) -> Option<usize> {
+        let side = perspective as usize;
+        for index in (0..=self.top).rev() {
+            let ply = &self.plies[index];
+            if ply.computed[side] {
+                return Some(index);
+            }
+            if ply.rebuilds[side] {
+                return None;
+            }
+        }
+        None
     }
 
-    fn update_from(&mut self, net: &Network, base: usize) {
+    fn update_from(&mut self, net: &Network, base: usize, perspective: Color) {
+        let side = perspective as usize;
         for index in base + 1..=self.top {
             let (before, after) = self.plies.split_at_mut(index);
+            let parent = &before[index - 1];
             let ply = &mut after[0];
-            update(
+            let view = parent.views[side];
+            let mut features = FeatureChanges::<MAX_PIECE_CHANGES>::default();
+            for change in ply.changes.as_slice() {
+                if let Some(feature) = piece_feature(perspective, view, change.piece, change.sq) {
+                    features.push(feature, change.action);
+                }
+            }
+            accumulate(
                 net,
-                &before[index - 1].accumulators,
-                ply.changes.as_slice(),
-                &mut ply.accumulators,
+                &parent.accumulators[side],
+                &features,
+                &mut ply.accumulators[side],
             );
-            ply.computed = true;
+            ply.views[side] = view;
+            ply.computed[side] = true;
         }
+    }
+
+    fn rebuild_top(&mut self, net: &Network, position: PositionView, perspective: Color) {
+        let side = perspective as usize;
+        let mut features = FeatureChanges::<MAX_PIECES>::default();
+        for feature in active_features(position, perspective) {
+            features.push(feature, Change::Add);
+        }
+        let ply = &mut self.plies[self.top];
+        accumulate(
+            net,
+            &net.feature_bias,
+            &features,
+            &mut ply.accumulators[side],
+        );
+        ply.views[side] = KingView::of(position, perspective);
+        ply.computed[side] = true;
     }
 }
