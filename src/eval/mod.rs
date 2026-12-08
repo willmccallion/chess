@@ -8,7 +8,9 @@ mod simd;
 pub mod stockfish;
 
 use crate::board::Board;
-use crate::types::{Bitboard, Centipawns, Color, Move, Piece, StackVec, castling_rook_squares};
+use crate::types::{
+    Bitboard, Centipawns, Color, Move, Piece, PieceKind, StackVec, castling_rook_squares,
+};
 use bootstrap::{Bootstrap, NoState};
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -27,6 +29,13 @@ pub struct PositionView<'b> {
     pub occupied: Bitboard,
     pub turn: Color,
     pub halfmove_clock: i32,
+}
+
+impl PositionView<'_> {
+    /// `color`'s king square; a board always has one king per side.
+    pub const fn king_square(self, color: Color) -> usize {
+        self.piece_bb[Piece::from_kind(PieceKind::King, color).index()].trailing_zeros() as usize
+    }
 }
 
 /// Whether an input feature comes into the position or leaves it.

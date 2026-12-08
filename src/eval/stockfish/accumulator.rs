@@ -2,7 +2,7 @@
 //! piece and threat changes each move records.
 
 use super::arch::PSQT_BUCKETS;
-use super::features::{SfPiece, active_threat_features, king_square, psq_index, threat_index};
+use super::features::{SfPiece, active_threat_features, psq_index, threat_index};
 use super::net_file::{FeatureTransformer, ThreatWeights};
 use super::network::{PerspectiveSums, SumsView};
 use super::threat_delta::{MAX_THREAT_DELTAS, ThreatDeltas};
@@ -131,7 +131,7 @@ impl<const N: usize> RefreshCache<N> {
         perspective: Color,
         target: &mut Accumulator<N>,
     ) {
-        let king_sq = king_square(position, perspective);
+        let king_sq = position.king_square(perspective);
         let entry = &mut self.entries[perspective as usize * 64 + king_sq];
         if !entry.valid {
             entry.acc.reset_to(&ft.biases);
@@ -417,7 +417,7 @@ impl AccumulatorStack {
             ply.computed[part as usize][p] = true;
             return;
         };
-        let king_sq = king_square(position, perspective);
+        let king_sq = position.king_square(perspective);
         let mut changes = FeatureChanges::default();
         for index in base + 1..=self.top {
             let (before, after) = self.plies.split_at_mut(index);
@@ -460,7 +460,7 @@ impl AccumulatorStack {
             ply.computed[part][p] = true;
             return;
         };
-        let king_sq = king_square(position, perspective);
+        let king_sq = position.king_square(perspective);
         let mut changes = FeatureChanges::default();
         for index in base + 1..=self.top {
             let (before, after) = self.plies.split_at_mut(index);
