@@ -19,7 +19,7 @@ pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
 /// Every king bucket's piece inputs, then the threat inputs.
 pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS + THREAT_INPUTS;
 /// Width of each perspective's accumulator.
-pub const HIDDEN: usize = 128;
+pub const HIDDEN: usize = 256;
 /// Output layers, one per band of piece counts.
 pub const OUTPUT_BUCKETS: usize = 8;
 /// Quantisation of the first layer's weights and biases.
@@ -47,9 +47,10 @@ const _: () = assert!(
     MAX_BIAS_WEIGHT + (MAX_ACTIVE_FEATURES + 2) * MAX_FEATURE_WEIGHT <= i16::MAX as i32,
     "the accumulator can overflow i16"
 );
+// Each perspective's sum is an i32; the two are added as i64.
 const _: () = assert!(
-    QA_I32 as i64 * QA_I32 as i64 * MAX_OUTPUT_WEIGHT as i64 * 2 * HIDDEN as i64 <= i32::MAX as i64,
-    "the output sum can overflow i32"
+    QA_I32 as i64 * QA_I32 as i64 * MAX_OUTPUT_WEIGHT as i64 * HIDDEN as i64 <= i32::MAX as i64,
+    "a perspective's output sum can overflow i32"
 );
 const _: () = assert!(
     QA_I32 * MAX_OUTPUT_WEIGHT <= i16::MAX as i32,
@@ -230,9 +231,9 @@ impl Network {
     /// Centipawns for the side to move, from its accumulator and the other side's.
     pub fn output(&self, us: &Column, them: &Column, bucket: OutputBucket) -> Centipawns {
         let layer = &self.output_layers[bucket.index()];
-        let sum = screlu_dot(&us.0, &layer.weights[0].0, QA)
-            + screlu_dot(&them.0, &layer.weights[1].0, QA);
-        let output = i64::from(sum / QA_I32 + layer.bias);
+        let sum = i64::from(screlu_dot(&us.0, &layer.weights[0].0, QA))
+            + i64::from(screlu_dot(&them.0, &layer.weights[1].0, QA));
+        let output = sum / i64::from(QA_I32) + i64::from(layer.bias);
         let cp = output * i64::from(EVAL_SCALE) / i64::from(QA_I32 * QB_I32);
         Centipawns::new(cp.clamp(-i64::from(MAX_EVAL_CP), i64::from(MAX_EVAL_CP)) as i32)
     }
