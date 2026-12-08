@@ -4,7 +4,7 @@
 use super::network::{EVAL_SCALE, Network};
 use crate::datagen::TrainingPosition;
 use crate::eval::Evaluator;
-use crate::game_runner::GameResult;
+use crate::game_runner::Outcome;
 use crate::types::Color;
 use std::fmt;
 
@@ -41,15 +41,12 @@ pub fn position_loss(net: &Network, position: &TrainingPosition, wdl: WdlShare) 
 }
 
 fn target(position: &TrainingPosition, wdl: WdlShare) -> f64 {
-    let white_result = match position.result {
-        GameResult::WhiteWin => 1.0,
-        GameResult::Draw => 0.5,
-        GameResult::BlackWin => 0.0,
-    };
+    let turn = position.board.turn();
+    let result = Outcome::of(position.result, turn).points();
     let white_score = f64::from(position.score);
-    let (result, score) = match position.board.turn() {
-        Color::White => (white_result, white_score),
-        Color::Black => (1.0 - white_result, -white_score),
+    let score = match turn {
+        Color::White => white_score,
+        Color::Black => -white_score,
     };
     let share = f64::from(wdl.get());
     share * result + (1.0 - share) * win_chance(score)
@@ -65,6 +62,7 @@ mod tests {
     use super::super::network::tests::net_bytes;
     use super::*;
     use crate::board::Board;
+    use crate::game_runner::GameResult;
     use crate::types::Centipawns;
 
     const TOLERANCE: f64 = 1e-12;
