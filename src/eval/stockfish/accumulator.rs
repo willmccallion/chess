@@ -5,9 +5,9 @@ use super::arch::PSQT_BUCKETS;
 use super::features::{SfPiece, active_threat_features, king_square, psq_index, threat_index};
 use super::net_file::{FeatureTransformer, ThreatWeights};
 use super::network::{PerspectiveSums, SumsView};
-use super::simd::{update_rows, update_rows_from};
 use super::threat_delta::{MAX_THREAT_DELTAS, ThreatDeltas};
-use crate::eval::{Change, MAX_PIECE_CHANGES, PieceChange, PositionView};
+use crate::eval::simd::{update_rows, update_rows_from};
+use crate::eval::{Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView};
 use crate::types::{Bitboard, Color, Piece, StackVec};
 
 pub const BIG_HALF: usize = 1024;
@@ -94,27 +94,6 @@ fn apply_psqt(psqt: &mut [i32; PSQT_BUCKETS], weights: &[i32], adds: &[usize], s
             for (sum, &w) in psqt.iter_mut().zip(row) {
                 *sum += sign * w;
             }
-        }
-    }
-}
-
-/// Feature indices to add and remove in one accumulator update.
-#[derive(Default)]
-struct FeatureChanges<const N: usize> {
-    adds: StackVec<usize, N>,
-    subs: StackVec<usize, N>,
-}
-
-impl<const N: usize> FeatureChanges<N> {
-    const fn clear(&mut self) {
-        self.adds.clear();
-        self.subs.clear();
-    }
-
-    const fn push(&mut self, feature: usize, change: Change) {
-        match change {
-            Change::Add => self.adds.push(feature),
-            Change::Remove => self.subs.push(feature),
         }
     }
 }

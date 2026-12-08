@@ -3,6 +3,7 @@
 
 pub mod bootstrap;
 pub mod own;
+mod simd;
 #[cfg(feature = "stockfish-nnue")]
 pub mod stockfish;
 
@@ -52,6 +53,28 @@ pub struct PieceChange {
     pub piece: Piece,
     pub sq: usize,
     pub action: Change,
+}
+
+/// Feature indices to add and remove in one accumulator update.
+#[derive(Default)]
+pub(crate) struct FeatureChanges<const N: usize> {
+    pub(crate) adds: StackVec<usize, N>,
+    pub(crate) subs: StackVec<usize, N>,
+}
+
+impl<const N: usize> FeatureChanges<N> {
+    #[cfg(feature = "stockfish-nnue")]
+    pub(crate) const fn clear(&mut self) {
+        self.adds.clear();
+        self.subs.clear();
+    }
+
+    pub(crate) const fn push(&mut self, feature: usize, change: Change) {
+        match change {
+            Change::Add => self.adds.push(feature),
+            Change::Remove => self.subs.push(feature),
+        }
+    }
 }
 
 /// Piece-square changes of `m` in `position` (before the move), in removal-then-add order.
