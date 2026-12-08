@@ -1,6 +1,7 @@
 //! The network's weights, read from the `quantised.bin` a bullet checkpoint saves, and its
 //! output layer.
 
+use crate::eval::simd::screlu_dot;
 use crate::types::Centipawns;
 use std::fmt;
 use std::path::Path;
@@ -35,6 +36,10 @@ const _: () = assert!(
 const _: () = assert!(
     QA_I32 as i64 * QA_I32 as i64 * MAX_OUTPUT_WEIGHT as i64 * 2 * HIDDEN as i64 <= i32::MAX as i64,
     "the output sum can overflow i32"
+);
+const _: () = assert!(
+    QA_I32 * MAX_OUTPUT_WEIGHT <= i16::MAX as i32,
+    "a clipped activation times an output weight can overflow i16"
 );
 
 const WEIGHT_COUNT: usize = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
@@ -159,25 +164,12 @@ impl Network {
 
     /// Centipawns for the side to move, from its accumulator and the other side's.
     pub fn output(&self, us: &Column, them: &Column) -> Centipawns {
-        let sum =
-            screlu_dot(us, &self.output_weights[0]) + screlu_dot(them, &self.output_weights[1]);
+        let sum = screlu_dot(&us.0, &self.output_weights[0].0, QA)
+            + screlu_dot(&them.0, &self.output_weights[1].0, QA);
         let output = i64::from(sum / QA_I32 + self.output_bias);
         let cp = output * i64::from(EVAL_SCALE) / i64::from(QA_I32 * QB_I32);
         Centipawns::new(cp.clamp(-i64::from(MAX_EVAL_CP), i64::from(MAX_EVAL_CP)) as i32)
     }
-}
-
-/// `Σ clamp(a, 0, QA)² × w`, in units of QA² × QB.
-fn screlu_dot(accumulator: &Column, weights: &Column) -> i32 {
-    accumulator
-        .0
-        .iter()
-        .zip(&weights.0)
-        .map(|(&a, &w)| {
-            let clipped = i32::from(a).clamp(0, QA_I32);
-            clipped * clipped * i32::from(w)
-        })
-        .sum()
 }
 
 #[cfg(test)]
