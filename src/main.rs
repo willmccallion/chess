@@ -6,7 +6,9 @@
 use chess::bench;
 use chess::board::Board;
 use chess::compare::{CompareConfig, run_compare};
+use chess::datagen::parse_training_line;
 use chess::eval;
+use chess::eval::own::{Network, WdlShare, position_loss};
 use chess::game_runner::{GameClock, StartPosition};
 use chess::openings;
 use chess::perft::{divide, perft};
@@ -20,6 +22,7 @@ use chess::tui;
 use chess::types::{Color, START_FEN};
 use chess::uci;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -49,6 +52,8 @@ enum Cmd {
     Perft(PerftArgs),
     /// Generate training positions from self-play, as `<FEN> | <score> | <result>` lines
     Datagen(DatagenArgs),
+    /// Loss of own-network checkpoints on held-out datagen positions, as bullet measures it
+    Validate(ValidateArgs),
     /// Play the engine in an interactive terminal board, watch it play itself, or learn
     Play(PlayArgs),
     /// Import puzzles for learn mode from the Lichess puzzle CSV (`-` reads stdin), e.g.
@@ -172,6 +177,73 @@ impl DatagenArgs {
             Err(e) => exit_with_error(&format!("datagen failed: {e}")),
         }
     }
+}
+
+#[derive(Args)]
+struct ValidateArgs {
+    /// Held-out `<FEN> | <score> | <result>` lines that none of the networks trained on
+    #[arg(long)]
+    data: PathBuf,
+    /// Read at most this many positions from the start of --data
+    #[arg(long, default_value_t = 1_000_000)]
+    positions: usize,
+    /// Share of each target taken from the game result, as in training
+    #[arg(long, default_value_t = WdlShare::DEFAULT, value_parser = parse_wdl_share)]
+    wdl: WdlShare,
+    /// `quantised.bin` files of networks with this build's architecture
+    #[arg(required = true)]
+    nets: Vec<PathBuf>,
+}
+
+impl ValidateArgs {
+    fn run(self) {
+        let nets: Vec<Network> = self
+            .nets
+            .iter()
+            .map(|path| {
+                Network::load(path)
+                    .unwrap_or_else(|e| exit_with_error(&format!("{}: {e}", path.display())))
+            })
+            .collect();
+        let (positions, loss_sums) = self.sum_losses(&nets);
+        println!("loss over {positions} positions (wdl {}):", self.wdl);
+        for (path, sum) in self.nets.iter().zip(loss_sums) {
+            println!("{:.6}  {}", sum / positions as f64, path.display());
+        }
+    }
+
+    /// The number of positions read and each network's summed loss over them.
+    fn sum_losses(&self, nets: &[Network]) -> (usize, Vec<f64>) {
+        let data_name = self.data.display();
+        let file = std::fs::File::open(&self.data)
+            .unwrap_or_else(|e| exit_with_error(&format!("{data_name}: {e}")));
+        let mut sums = vec![0.0; nets.len()];
+        let mut positions = 0;
+        for (index, line) in BufReader::new(file)
+            .lines()
+            .take(self.positions)
+            .enumerate()
+        {
+            let line = line.unwrap_or_else(|e| exit_with_error(&format!("{data_name}: {e}")));
+            let position = parse_training_line(&line)
+                .unwrap_or_else(|e| exit_with_error(&format!("{data_name}:{}: {e}", index + 1)));
+            for (sum, net) in sums.iter_mut().zip(nets) {
+                *sum += position_loss(net, &position, self.wdl);
+            }
+            positions += 1;
+        }
+        if positions == 0 {
+            exit_with_error(&format!("{data_name}: no positions"));
+        }
+        (positions, sums)
+    }
+}
+
+fn parse_wdl_share(text: &str) -> Result<WdlShare, String> {
+    text.parse()
+        .ok()
+        .and_then(WdlShare::new)
+        .ok_or_else(|| format!("expected a share from 0 to 1, got '{text}'"))
 }
 
 #[derive(Args)]
@@ -768,6 +840,7 @@ fn main() {
     match cli.cmd.take().unwrap_or(Cmd::Uci) {
         Cmd::Perft(args) => args.run(),
         Cmd::Datagen(args) => args.run(&cli),
+        Cmd::Validate(args) => args.run(),
         Cmd::Play(args) => args.run(&cli),
         Cmd::ImportPuzzles(args) => args.run(),
         Cmd::Eval(args) => args.run(&cli),

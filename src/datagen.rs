@@ -5,6 +5,7 @@
 //! White's side: the text format bullet converts to its data.
 
 use crate::board::Board;
+use crate::board::fen::FenError;
 use crate::game_runner::{GameResult, position_outcome};
 use crate::search::{
     Depth, NodeLimit, Score, SearchControl, SearchLimits, SearchThreads, search_reporting,
@@ -14,6 +15,7 @@ use crate::tt::SharedTransTable;
 use crate::types::{Centipawns, Color, Move, MoveList};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -139,11 +141,74 @@ const fn result_text(result: GameResult) -> &'static str {
     }
 }
 
+fn parse_result(text: &str) -> Option<GameResult> {
+    [GameResult::WhiteWin, GameResult::Draw, GameResult::BlackWin]
+        .into_iter()
+        .find(|&result| result_text(result) == text)
+}
+
+const FIELD_SEPARATOR: &str = " | ";
+
 fn write_game(out: &mut impl Write, game: &GameRecord) -> io::Result<()> {
     for (fen, score) in &game.positions {
-        writeln!(out, "{fen} | {score} | {}", result_text(game.result))?;
+        writeln!(
+            out,
+            "{fen}{FIELD_SEPARATOR}{score}{FIELD_SEPARATOR}{}",
+            result_text(game.result)
+        )?;
     }
     Ok(())
+}
+
+/// A position read back from a datagen line; score and result are from White's side.
+pub struct TrainingPosition {
+    pub board: Board,
+    pub score: Centipawns,
+    pub result: GameResult,
+}
+
+#[derive(Debug)]
+pub enum TrainingLineError {
+    /// The line does not have the three ` | `-separated fields; this is how many it has.
+    FieldCount(usize),
+    Fen(FenError),
+    Score(String),
+    Result(String),
+}
+
+impl fmt::Display for TrainingLineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FieldCount(count) => write!(
+                f,
+                "expected `<FEN> | <score> | <result>`, found {count} field(s)"
+            ),
+            Self::Fen(e) => write!(f, "bad FEN: {e}"),
+            Self::Score(text) => write!(f, "score '{text}' is not whole centipawns"),
+            Self::Result(text) => write!(f, "result '{text}' is not 1.0, 0.5 or 0.0"),
+        }
+    }
+}
+
+impl std::error::Error for TrainingLineError {}
+
+/// Parses one `<FEN> | <score> | <result>` line as datagen writes it.
+pub fn parse_training_line(line: &str) -> Result<TrainingPosition, TrainingLineError> {
+    let fields: Vec<&str> = line.split(FIELD_SEPARATOR).collect();
+    let &[fen, score, result] = fields.as_slice() else {
+        return Err(TrainingLineError::FieldCount(fields.len()));
+    };
+    let board = Board::from_fen(fen).map_err(TrainingLineError::Fen)?;
+    let score = score
+        .parse()
+        .map_err(|_| TrainingLineError::Score(score.to_string()))?;
+    let result =
+        parse_result(result).ok_or_else(|| TrainingLineError::Result(result.to_string()))?;
+    Ok(TrainingPosition {
+        board,
+        score: Centipawns::new(score),
+        result,
+    })
 }
 
 /// The engine's verdict on a position, from White's side.
@@ -403,5 +468,50 @@ mod tests {
             assert!(i32::from(score).abs() <= MAX_KEPT_SCORE.get());
             assert!(["1.0", "0.5", "0.0"].contains(&fields[2]));
         }
+    }
+
+    #[test]
+    fn written_lines_parse_back_to_the_same_position_score_and_result() {
+        let fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+        let game = GameRecord {
+            positions: vec![(fen.to_string(), Centipawns::new(-37))],
+            result: GameResult::BlackWin,
+        };
+        let mut text = Vec::new();
+        write_game(&mut text, &game).unwrap();
+
+        let parsed = parse_training_line(String::from_utf8(text).unwrap().trim_end()).unwrap();
+
+        assert_eq!(parsed.board.to_fen(), fen);
+        assert_eq!(parsed.score, Centipawns::new(-37));
+        assert_eq!(parsed.result, GameResult::BlackWin);
+    }
+
+    #[test]
+    fn a_line_without_three_fields_is_rejected() {
+        let error = parse_training_line("8/8/8/8/8/8/8/K6k w - - 0 1 | 12").err();
+
+        assert!(matches!(error, Some(TrainingLineError::FieldCount(2))));
+    }
+
+    #[test]
+    fn a_fractional_score_is_rejected() {
+        let error = parse_training_line("8/8/8/8/8/8/8/K6k w - - 0 1 | 12.5 | 0.5").err();
+
+        assert!(matches!(error, Some(TrainingLineError::Score(text)) if text == "12.5"));
+    }
+
+    #[test]
+    fn an_unknown_result_is_rejected() {
+        let error = parse_training_line("8/8/8/8/8/8/8/K6k w - - 0 1 | 12 | 1").err();
+
+        assert!(matches!(error, Some(TrainingLineError::Result(text)) if text == "1"));
+    }
+
+    #[test]
+    fn a_bad_fen_is_rejected() {
+        let error = parse_training_line("8/8/8 w - - 0 1 | 12 | 0.5").err();
+
+        assert!(matches!(error, Some(TrainingLineError::Fen(_))));
     }
 }

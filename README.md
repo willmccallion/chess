@@ -302,6 +302,16 @@ target/release/chess --eval own --own-net trainer/checkpoints/gen0-40/quantised.
 
 `bullet-utils interleave` merges shuffled files, so a generation can also train on earlier generations' data.
 
+bullet does not compute a validation loss, so `validate` does: it scores networks on held-out positions with the same target and loss bullet trains on, using the engine's quantised inference. A network that fits its training data better but held-out positions worse is overfitting, which shows before any games are played. Keep the held-out lines out of training, e.g. by training on the rest of the file:
+
+```bash
+head -n 1000000 data/gen2.txt > data/val-gen2.txt
+target/release/chess validate --data data/val-gen2.txt \
+  trainer/checkpoints/gen1-10/quantised.bin trainer/checkpoints/gen1-40/quantised.bin
+```
+
+A build loads only networks of its own architecture, so comparing widths needs one build per width.
+
 ---
 
 ## Acknowledgements
