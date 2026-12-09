@@ -186,6 +186,35 @@ mod tests {
     }
 
     #[test]
+    fn evaluating_after_several_unevaluated_moves_matches_a_fresh_evaluation() {
+        let net = random_net();
+        let mut rng = StdRng::seed_from_u64(11);
+        for _game in 0..20 {
+            let mut board = Board::from_fen(crate::types::START_FEN).unwrap();
+            let mut state = net.new_state();
+            for ply in 0..120 {
+                if ply % 4 == 0 {
+                    let incremental = net.evaluate(&mut state, board.position_view());
+                    assert_eq!(
+                        incremental,
+                        refreshed_eval(&net, &board),
+                        "{}",
+                        board.to_fen()
+                    );
+                }
+                let mut moves = MoveList::new();
+                board.generate_legal_moves(&mut moves);
+                if moves.is_empty() {
+                    break;
+                }
+                let m = moves.get(rng.gen_range(0..moves.len()));
+                state.push_move(board.position_view(), m);
+                board.make_move(m);
+            }
+        }
+    }
+
+    #[test]
     fn unmade_moves_return_to_the_earlier_evaluation() {
         let net = random_net();
         let mut board =
