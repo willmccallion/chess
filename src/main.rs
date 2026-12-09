@@ -59,6 +59,9 @@ enum Cmd {
     /// Import puzzles for learn mode from the Lichess puzzle CSV (`-` reads stdin), e.g.
     /// `zstd -dc lichess_db_puzzle.csv.zst | chess import-puzzles -`
     ImportPuzzles(ImportPuzzlesArgs),
+    /// Take self-play start positions from a Lichess PGN export (`-` reads stdin), e.g.
+    /// `zstd -dc lichess_db_standard_rated_2024-01.pgn.zst | chess extract-openings - --out o.fen`
+    ExtractOpenings(ExtractOpeningsArgs),
     Eval(EvalArgs),
     /// Print the Stockfish 18 network's per-bucket contributions, as Stockfish's `eval` does
     #[cfg(feature = "stockfish-nnue")]
@@ -349,6 +352,85 @@ impl ImportPuzzlesArgs {
         let store = open_coach_store(coach_dir);
         import_puzzles(&path, &store, per_band.max(1));
     }
+}
+
+#[derive(Args)]
+struct ExtractOpeningsArgs {
+    /// PGN file, or `-` for stdin
+    path: String,
+    /// File to create with one FEN per line; an existing file is never overwritten
+    #[arg(long)]
+    out: std::path::PathBuf,
+    /// Stop after writing this many positions
+    #[arg(long, default_value_t = 1_000_000)]
+    count: u64,
+    /// Both players must be rated at least this
+    #[arg(long, default_value_t = 1800)]
+    min_elo: u32,
+    /// Skip games whose starting clock is shorter, in seconds
+    #[arg(long, default_value_t = 180)]
+    min_base_seconds: u32,
+    /// Fewest moves into a game to take its position
+    #[arg(long, default_value_t = 8)]
+    min_ply: usize,
+    /// Most moves into a game to take its position
+    #[arg(long, default_value_t = 24)]
+    max_ply: usize,
+    /// EPD or FEN file of positions never to write, such as the match openings
+    #[arg(long)]
+    exclude: Option<std::path::PathBuf>,
+    /// Seed for choosing the ply in each game
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+}
+
+impl ExtractOpeningsArgs {
+    fn run(self) {
+        use chess::human_openings::{GameFilter, OpeningCollector};
+        use rand::SeedableRng;
+        use std::io::{BufRead, BufReader, BufWriter, Write};
+        if self.max_ply < self.min_ply {
+            exit_with_error(&format!(
+                "--max-ply {} is below --min-ply {}",
+                self.max_ply, self.min_ply
+            ));
+        }
+        let excluded = self.exclude.as_deref().map_or_else(Vec::new, |path| {
+            read_lines(path)
+                .unwrap_or_else(|e| exit_with_error(&format!("reading {}: {e}", path.display())))
+        });
+        let filter = GameFilter {
+            min_elo: self.min_elo,
+            min_base_seconds: self.min_base_seconds,
+            plies: self.min_ply..=self.max_ply,
+        };
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.out)
+            .unwrap_or_else(|e| exit_with_error(&format!("creating {}: {e}", self.out.display())));
+        let mut out = BufWriter::new(file);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(self.seed);
+        let pgn: Box<dyn BufRead> = if self.path == "-" {
+            Box::new(std::io::stdin().lock())
+        } else {
+            let file = std::fs::File::open(&self.path)
+                .unwrap_or_else(|e| exit_with_error(&format!("cannot open {}: {e}", self.path)));
+            Box::new(BufReader::new(file))
+        };
+        let summary = OpeningCollector::new(filter, excluded)
+            .extract(pgn, self.count, &mut rng, &mut out)
+            .and_then(|summary| out.flush().map(|()| summary))
+            .unwrap_or_else(|e| exit_with_error(&format!("extracting openings: {e}")));
+        println!(
+            "{} positions from {} games",
+            summary.positions_written, summary.games_read
+        );
+    }
+}
+
+fn read_lines(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    std::fs::read_to_string(path).map(|text| text.lines().map(String::from).collect())
 }
 
 #[derive(Args)]
@@ -857,6 +939,7 @@ fn main() {
         Cmd::Validate(args) => args.run(),
         Cmd::Play(args) => args.run(&cli),
         Cmd::ImportPuzzles(args) => args.run(),
+        Cmd::ExtractOpenings(args) => args.run(),
         Cmd::Eval(args) => args.run(&cli),
         #[cfg(feature = "stockfish-nnue")]
         Cmd::EvalTrace(args) => args.run(),
