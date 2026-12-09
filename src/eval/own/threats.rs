@@ -26,8 +26,9 @@ const KINDS: [PieceKind; 6] = [
     PieceKind::King,
 ];
 
-/// Rough piece values, by kind, for telling a cheaper attacker; kings never hang.
-const VALUES: [u32; 5] = [1, 3, 3, 5, 9];
+/// Files a and h, which pawn captures must not wrap across.
+const FILE_A: Bitboard = 0x0101_0101_0101_0101;
+const FILE_H: Bitboard = 0x8080_8080_8080_8080;
 
 /// One side's pieces: their squares by kind, pawns first, and which way its pawns capture.
 pub struct Army {
@@ -39,42 +40,66 @@ impl Army {
     /// Squares this army attacks with each kind of piece, given every occupied square.
     fn attacks_by_kind(&self, occupied: Bitboard) -> [Bitboard; 6] {
         KINDS.map(|kind| {
-            let mut attacked = 0;
-            let mut squares = self.pieces[kind as usize];
-            while squares != 0 {
-                let square = squares.trailing_zeros() as usize;
-                squares &= squares - 1;
-                attacked |= piece_attacks(kind, self.pawns_capture_as, square, occupied);
+            let squares = self.pieces[kind as usize];
+            if kind == PieceKind::Pawn {
+                return pawn_attacks(squares, self.pawns_capture_as);
             }
-            attacked
+            squares_of(squares).fold(0, |attacked, square| {
+                attacked | piece_attacks(kind, square, occupied)
+            })
         })
     }
 }
 
-/// Squares of `own`'s pieces, other than its king, that hang to `enemy`: attacked and
-/// undefended, or attacked by a cheaper piece.
-pub fn hanging(own: &Army, enemy: &Army, occupied: Bitboard) -> Bitboard {
-    let union = |attacks: [Bitboard; 6]| attacks.iter().fold(0, |all, &bb| all | bb);
-    let enemy_attacks = enemy.attacks_by_kind(occupied);
-    let undefended = union(enemy_attacks) & !union(own.attacks_by_kind(occupied));
-    let mut hung = 0;
-    for (victim, &value) in VALUES.iter().enumerate() {
-        let cheaper = VALUES
-            .iter()
-            .zip(enemy_attacks)
-            .filter(|&(&attacker, _)| attacker < value)
-            .fold(0, |all, (_, attacks)| all | attacks);
-        hung |= own.pieces[victim] & (undefended | cheaper);
-    }
-    hung
+/// Squares of each army's pieces, other than its king, that hang to the other: attacked
+/// and undefended, or attacked by a cheaper piece.
+pub fn hanging(first: &Army, second: &Army, occupied: Bitboard) -> [Bitboard; 2] {
+    let first_attacks = first.attacks_by_kind(occupied);
+    let second_attacks = second.attacks_by_kind(occupied);
+    [
+        hanging_to(first, &first_attacks, &second_attacks),
+        hanging_to(second, &second_attacks, &first_attacks),
+    ]
 }
 
-fn piece_attacks(kind: PieceKind, side: Color, square: usize, occupied: Bitboard) -> Bitboard {
+/// `own`'s pieces that hang, given the squares each side attacks by kind of piece.
+fn hanging_to(own: &Army, own_attacks: &[Bitboard; 6], enemy_attacks: &[Bitboard; 6]) -> Bitboard {
+    let union = |attacks: &[Bitboard; 6]| attacks.iter().fold(0, |all, &bb| all | bb);
+    let undefended = union(enemy_attacks) & !union(own_attacks);
+    let [pawns, knights, bishops, rooks, ..] = *enemy_attacks;
+    let by_minors = pawns | knights | bishops;
+    let by_cheaper = [0, pawns, pawns, by_minors, by_minors | rooks];
+    own.pieces
+        .iter()
+        .zip(by_cheaper)
+        .fold(0, |hung, (&victims, cheaper)| {
+            hung | victims & (undefended | cheaper)
+        })
+}
+
+/// Squares `pawns` of `side` attack, all at once.
+const fn pawn_attacks(pawns: Bitboard, side: Color) -> Bitboard {
+    match side {
+        Color::White => (pawns << 7 & !FILE_H) | (pawns << 9 & !FILE_A),
+        Color::Black => (pawns >> 9 & !FILE_H) | (pawns >> 7 & !FILE_A),
+    }
+}
+
+fn squares_of(mut squares: Bitboard) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if squares == 0 {
+            return None;
+        }
+        let square = squares.trailing_zeros() as usize;
+        squares &= squares - 1;
+        Some(square)
+    })
+}
+
+/// Squares a piece of `kind` other than a pawn attacks from `square`.
+fn piece_attacks(kind: PieceKind, square: usize, occupied: Bitboard) -> Bitboard {
     match kind {
-        PieceKind::Pawn => match side {
-            Color::White => magics::WHITE_PAWN_ATTACKS[square],
-            Color::Black => magics::BLACK_PAWN_ATTACKS[square],
-        },
+        PieceKind::Pawn => 0,
         PieceKind::Knight => magics::knight_attacks_from(square),
         PieceKind::Bishop => magics::get_bishop_attacks(square, occupied),
         PieceKind::Rook => magics::get_rook_attacks(square, occupied),
@@ -108,10 +133,7 @@ fn army_of(position: PositionView, color: Color) -> Army {
 fn hanging_pieces(position: PositionView) -> [Bitboard; 2] {
     let white = army_of(position, Color::White);
     let black = army_of(position, Color::Black);
-    [
-        hanging(&white, &black, position.occupied),
-        hanging(&black, &white, position.occupied),
-    ]
+    hanging(&white, &black, position.occupied)
 }
 
 /// Threat inputs active in `position` from `perspective`.
@@ -151,10 +173,7 @@ fn threat_features(
 ) -> StackVec<usize, MAX_THREATS> {
     let mut features = StackVec::default();
     for owner in [Color::White, Color::Black] {
-        let mut attacked = attacked[owner as usize];
-        while attacked != 0 {
-            let square = attacked.trailing_zeros() as usize;
-            attacked &= attacked - 1;
+        for square in squares_of(attacked[owner as usize]) {
             if let Some(kind) = position.piece_on[square].kind() {
                 features.push(threat_index(perspective, view, owner, kind, square));
             }

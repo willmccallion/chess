@@ -64,10 +64,7 @@ impl SparseInputType for PiecesAndThreats {
             pieces: theirs,
             pawns_capture_as: Color::Black,
         };
-        let hanging_by_owner = [
-            hanging(&ours, &theirs, pos.occ()),
-            hanging(&theirs, &ours, pos.occ()),
-        ];
+        let hanging_by_owner = hanging(&ours, &theirs, pos.occ());
         let (stm_flip, ntm_flip) = (file_flip(pos.our_ksq()), file_flip(pos.opp_ksq()));
         for (piece, square) in *pos {
             let owner = usize::from(piece & 8 > 0);
