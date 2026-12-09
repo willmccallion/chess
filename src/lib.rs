@@ -9,6 +9,7 @@ pub mod eval;
 pub use board::fen;
 pub mod game_runner;
 pub mod history;
+pub mod human_openings;
 pub mod legality;
 pub mod magics;
 pub mod movepicker;
