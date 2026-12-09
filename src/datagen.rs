@@ -38,6 +38,21 @@ const DRAW_PLIES: usize = 8;
 const DRAW_MIN_PLY: usize = 60;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The chance that each position eligible for training is written, so a game contributes
+/// a sample of its positions rather than a run of near-identical ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepProbability(f64);
+
+impl KeepProbability {
+    pub const ALL: Self = Self(1.0);
+
+    /// `None` unless `probability` is in (0, 1].
+    #[must_use]
+    pub fn new(probability: f64) -> Option<Self> {
+        (probability > 0.0 && probability <= 1.0).then_some(Self(probability))
+    }
+}
+
 pub struct DatagenConfig {
     /// Created by the run; an existing file is never overwritten.
     pub output: PathBuf,
@@ -48,6 +63,7 @@ pub struct DatagenConfig {
     /// Uniformly random moves played from the start position before the engine takes over,
     /// a count drawn uniformly from this range for each game.
     pub random_plies: RangeInclusive<usize>,
+    pub keep_probability: KeepProbability,
     pub seed: u64,
     pub hash_mb: usize,
 }
@@ -328,6 +344,7 @@ fn play_training_game(
             && cp.abs() <= MAX_KEPT_SCORE
             && best.is_quiet()
             && !board.in_check()
+            && rng.gen_bool(config.keep_probability.0)
         {
             positions.push((board.to_fen(), cp));
         }
@@ -446,6 +463,7 @@ mod tests {
                 hard: 3000,
             },
             random_plies: 8..=9,
+            keep_probability: KeepProbability::ALL,
             seed: 1,
             hash_mb: 1,
         };
@@ -469,6 +487,15 @@ mod tests {
             assert!(i32::from(score).abs() <= MAX_KEPT_SCORE.get());
             assert!(["1.0", "0.5", "0.0"].contains(&fields[2]));
         }
+    }
+
+    #[test]
+    fn keep_probability_must_be_above_zero_and_at_most_one() {
+        assert_eq!(KeepProbability::new(0.0), None);
+        assert_eq!(KeepProbability::new(1.5), None);
+        assert_eq!(KeepProbability::new(f64::NAN), None);
+        assert_eq!(KeepProbability::new(1.0), Some(KeepProbability::ALL));
+        assert!(KeepProbability::new(0.25).is_some());
     }
 
     #[test]
