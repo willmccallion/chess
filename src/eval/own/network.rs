@@ -13,9 +13,21 @@ use std::path::Path;
 
 /// Piece-square inputs per king bucket: own and enemy halves of 6 piece kinds × 64 squares.
 pub const PIECE_SQUARE_INPUTS: usize = 768;
-/// Each side's king square to its input bucket, for files a–d, rank 1 first; the board is
-/// mirrored when the king is on e–h.
-pub const KING_BUCKET_LAYOUT: [usize; 32] = [0; 32];
+/// Each side's king square to its input bucket, for files a–d, rank 1 first.
+///
+/// The board is mirrored when the king is on e–h. The buckets are the corners and centre
+/// of the back rank, the second rank, and the rest.
+#[rustfmt::skip]
+pub const KING_BUCKET_LAYOUT: [usize; 32] = [
+    0, 0, 1, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+];
 pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
 /// Every king bucket's piece inputs, then the threat inputs.
 pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS + THREAT_INPUTS;
@@ -45,8 +57,9 @@ const PAIRWISE_SHIFT: f32 = 512.0;
 /// Turns an 8-bit layer sum back into the float the trainer computed.
 const L1_DEQUANTISE: f32 = PAIRWISE_SHIFT / (QA_I32 * QA_I32 * Q_L1 as i32) as f32;
 
-/// The trainer clips input weights to ±0.99, so they quantise within ±QA.
-const MAX_FEATURE_WEIGHT: i32 = QA_I32;
+/// The trainer clips each bucket's input weights and the factoriser it folds into them to
+/// ±0.95 apiece, so a merged weight is within ±1.9, which quantises within ±485.
+const MAX_FEATURE_WEIGHT: i32 = 485;
 /// Bullet clips other weights to ±1.98, so they quantise within ±2 × their factor.
 const MAX_BIAS_WEIGHT: i32 = 2 * QA_I32;
 /// Most pieces on a board, each with its piece input and at most one threat input.

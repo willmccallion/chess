@@ -1,15 +1,24 @@
 //! The engine's inputs as bullet reads them: mirrored piece-square inputs per king bucket,
-//! as `ChessBucketsMirrored` gives them, then one threat input per hanging piece.
+//! as `ChessBucketsMirrored` gives them, then one threat input per hanging piece. Training
+//! adds a factoriser input for each piece, shared by every king bucket, after them all.
 
 use bullet::game::formats::bulletformat::ChessBoard;
 use bullet::game::inputs::{ChessBucketsMirrored, SparseInputType};
-use chess::eval::own::{Army, INPUTS, KING_BUCKET_LAYOUT, THREAT_OFFSET, hanging};
+use chess::eval::own::{
+    Army, INPUTS, KING_BUCKET_LAYOUT, PIECE_SQUARE_INPUTS, THREAT_OFFSET, hanging,
+};
 use chess::types::{Bitboard, Color};
 
 /// Flips a square's file, mirroring the board left to right.
 const MIRROR: usize = 0b111;
 /// Flips a square's rank, turning the board round for the other side.
 const FLIP_RANKS: usize = 0b11_1000;
+
+/// Where the factoriser inputs start: one per piece-square input of a single king bucket,
+/// after every input the engine reads, so that trained weights fold back into the engine's.
+pub const FACTORISER_OFFSET: usize = INPUTS;
+/// Every input bullet trains on.
+pub const TRAINING_INPUTS: usize = FACTORISER_OFFSET + PIECE_SQUARE_INPUTS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PiecesAndThreats {
@@ -43,16 +52,23 @@ impl SparseInputType for PiecesAndThreats {
     type RequiredDataType = ChessBoard;
 
     fn num_inputs(&self) -> usize {
-        INPUTS
+        TRAINING_INPUTS
     }
 
-    /// Every piece's input, and a threat input for each piece that hangs.
+    /// Every piece's input and its factoriser input, and a threat input for each piece
+    /// that hangs.
     fn max_active(&self) -> usize {
-        2 * self.pieces.max_active()
+        3 * self.pieces.max_active()
     }
 
     fn map_features<F: FnMut(usize, usize)>(&self, pos: &ChessBoard, mut f: F) {
-        self.pieces.map_features(pos, &mut f);
+        self.pieces.map_features(pos, |stm, ntm| {
+            f(stm, ntm);
+            f(
+                FACTORISER_OFFSET + stm % PIECE_SQUARE_INPUTS,
+                FACTORISER_OFFSET + ntm % PIECE_SQUARE_INPUTS,
+            );
+        });
 
         let [ours, theirs] = pieces_by_side(pos);
         // The board is turned so the side to move plays up it, capturing as White does.
@@ -81,10 +97,12 @@ impl SparseInputType for PiecesAndThreats {
     }
 
     fn shorthand(&self) -> String {
-        format!("{}+hanging", self.pieces.shorthand())
+        format!("{}+hanging+factoriser", self.pieces.shorthand())
     }
 
     fn description(&self) -> String {
-        "Mirrored king-bucketed piece-square inputs and hanging-piece threat inputs".to_string()
+        "Mirrored king-bucketed piece-square inputs, hanging-piece threat inputs and a \
+         factoriser shared by the king buckets"
+            .to_string()
     }
 }
