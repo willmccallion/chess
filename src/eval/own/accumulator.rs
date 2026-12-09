@@ -223,7 +223,7 @@ pub struct AccumulatorStack {
     plies: Vec<Ply>,
     top: usize,
     /// The last rebuild with each view, indexed by perspective then `KingView::index`.
-    rebuilt: Box<[[Option<Rebuilt>; VIEWS]; 2]>,
+    rebuilt: Vec<Option<Rebuilt>>,
 }
 
 /// A copy rooted at the current position, without the line that led to it: a search never
@@ -249,7 +249,7 @@ impl AccumulatorStack {
         Self {
             plies: vec![Ply::new()],
             top: 0,
-            rebuilt: Box::new([const { [const { None }; VIEWS] }; 2]),
+            rebuilt: std::iter::repeat_with(|| None).take(2 * VIEWS).collect(),
         }
     }
 
@@ -338,7 +338,8 @@ impl AccumulatorStack {
     fn rebuild_top(&mut self, net: &Network, position: PositionView, perspective: Color) {
         let side = perspective as usize;
         let view = KingView::of(position, perspective);
-        let rebuilt = self.rebuilt[side][view.index()].get_or_insert_with(|| Rebuilt::empty(net));
+        let rebuilt =
+            self.rebuilt[side * VIEWS + view.index()].get_or_insert_with(|| Rebuilt::empty(net));
         let features = rebuilt.changes_to(position, perspective, view);
         let ply = &mut self.plies[self.top];
         accumulate(

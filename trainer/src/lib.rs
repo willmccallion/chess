@@ -5,30 +5,40 @@
 pub mod binpack;
 mod inputs;
 
-pub use inputs::PiecesAndThreats;
+pub use inputs::{FACTORISER_OFFSET, PiecesAndThreats, TRAINING_INPUTS};
 
 use bullet::game::outputs::MaterialCount;
 use bullet::nn::optimiser::{AdamW, AdamWOptimiser, AdamWParams};
 use bullet::trainer::save::SavedFormat;
 use bullet::value::{ValueTrainer, ValueTrainerBuilder};
 use chess::eval::own::{
-    HIDDEN, INPUTS, KING_BUCKETS, L1, L1_INPUTS, L2, OUTPUT_BUCKETS, PAIRS, Q_L1, QA,
+    HIDDEN, KING_BUCKETS, L1, L1_INPUTS, L2, OUTPUT_BUCKETS, PAIRS, PIECE_SQUARE_INPUTS, Q_L1, QA,
 };
-
-// Several king buckets want a factoriser shared across them, shaped to leave the threat
-// inputs out; it has to be rebuilt before the layout gets more than one bucket.
-const _: () = assert!(
-    KING_BUCKETS == 1,
-    "king buckets need a factoriser that skips the threat inputs"
-);
 
 pub type Network = ValueTrainer<AdamWOptimiser, PiecesAndThreats, MaterialCount<OUTPUT_BUCKETS>>;
 
-/// Clipping for the input weights, which the engine quantises within ±QA so that a piece
-/// input and a threat input for each of 32 pieces cannot overflow its accumulator.
-const INPUT_WEIGHT_LIMIT: f32 = 0.99;
-/// Roughly how many inputs a position activates: a piece input per piece, and a few threats.
-const ACTIVE_INPUTS: usize = 32;
+/// Clipping for the input weights, the factoriser's included, so that a bucket's weight
+/// plus the factoriser's stays within the ±1.9 the engine's accumulator bounds assume.
+const INPUT_WEIGHT_LIMIT: f32 = 0.95;
+/// Roughly how many inputs a position activates: a piece input and its factoriser twin
+/// per piece, and a few threats.
+const ACTIVE_INPUTS: usize = 64;
+
+/// The engine's input weights from the trained ones: the factoriser's weights added to
+/// every king bucket's piece weights, and dropped. Weights are input by input, `HIDDEN`
+/// each, as bullet stores them.
+pub fn fold_factoriser(weights: &[f32]) -> Vec<f32> {
+    let (engine_weights, factoriser) = weights.split_at(FACTORISER_OFFSET * HIDDEN);
+    let piece_weights = KING_BUCKETS * PIECE_SQUARE_INPUTS * HIDDEN;
+    let shared = factoriser.iter().cycle().take(piece_weights);
+    let (bucketed, threats) = engine_weights.split_at(piece_weights);
+    bucketed
+        .iter()
+        .zip(shared)
+        .map(|(weight, shared)| weight + shared)
+        .chain(threats.iter().copied())
+        .collect()
+}
 
 /// A freshly initialised network, saving checkpoints in the engine's format: the first
 /// layer quantised to i16, the next to i8, and the small layers after as floats. Every
@@ -40,7 +50,10 @@ pub fn network() -> Network {
         .inputs(PiecesAndThreats::default())
         .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
         .save_format(&[
-            SavedFormat::id("l0w").round().quantise::<i16>(QA),
+            SavedFormat::id("l0w")
+                .transform(|_, weights| fold_factoriser(&weights))
+                .round()
+                .quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
             SavedFormat::id("l1w")
                 .transpose()
@@ -54,7 +67,7 @@ pub fn network() -> Network {
         ])
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-            let l0 = builder.new_affine("l0", INPUTS, HIDDEN);
+            let l0 = builder.new_affine("l0", TRAINING_INPUTS, HIDDEN);
             // Scaled for the inputs a position activates, not every input there is.
             l0.init_with_effective_input_size(ACTIVE_INPUTS);
             let l1 = builder.new_affine("l1", L1_INPUTS, OUTPUT_BUCKETS * L1);
@@ -77,4 +90,28 @@ pub fn network() -> Network {
     };
     network.optimiser.set_params_for_weight("l0w", clipping);
     network
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chess::eval::own::INPUTS;
+
+    #[test]
+    fn folding_adds_the_factoriser_to_every_buckets_pieces_but_not_to_threats() {
+        let mut weights = vec![1.0; INPUTS * HIDDEN];
+        let factoriser: Vec<f32> = (0..PIECE_SQUARE_INPUTS * HIDDEN)
+            .map(|i| i as f32)
+            .collect();
+        weights.extend(&factoriser);
+
+        let folded = fold_factoriser(&weights);
+
+        let piece_weights = KING_BUCKETS * PIECE_SQUARE_INPUTS * HIDDEN;
+        assert_eq!(folded.len(), INPUTS * HIDDEN);
+        for (i, &weight) in folded[..piece_weights].iter().enumerate() {
+            assert_eq!(weight, 1.0 + factoriser[i % factoriser.len()]);
+        }
+        assert!(folded[piece_weights..].iter().all(|&weight| weight == 1.0));
+    }
 }
