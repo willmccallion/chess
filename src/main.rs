@@ -126,6 +126,9 @@ struct DatagenArgs {
     /// Most random moves from the start position; each game draws a count uniformly between
     #[arg(long, default_value_t = 9)]
     max_random_plies: usize,
+    /// Chance that each eligible position is written, in (0, 1]
+    #[arg(long, default_value = "1", value_parser = parse_keep_probability)]
+    keep_probability: chess::datagen::KeepProbability,
     /// Seed for the random openings (defaults to the clock)
     #[arg(long)]
     seed: Option<u64>,
@@ -144,6 +147,7 @@ impl DatagenArgs {
             hard_nodes,
             min_random_plies,
             max_random_plies,
+            keep_probability,
             seed,
             hash,
         } = self;
@@ -169,6 +173,7 @@ impl DatagenArgs {
                     .max(soft_nodes.max(1)),
             },
             random_plies: min_random_plies..=max_random_plies,
+            keep_probability,
             seed,
             hash_mb: hash.max(1),
         };
@@ -875,6 +880,13 @@ fn print_params() {
             spec.name, spec.default, spec.min, spec.max, spec.step
         );
     }
+}
+
+fn parse_keep_probability(text: &str) -> Result<chess::datagen::KeepProbability, String> {
+    text.parse()
+        .ok()
+        .and_then(chess::datagen::KeepProbability::new)
+        .ok_or_else(|| format!("'{text}' is not a probability in (0, 1]"))
 }
 
 fn exit_with_error(message: &str) -> ! {
