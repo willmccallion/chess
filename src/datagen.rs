@@ -17,7 +17,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +53,36 @@ impl KeepProbability {
     }
 }
 
+/// Where each game's random opening moves start from.
+pub enum OpeningRoots {
+    StartPosition,
+    /// A position drawn uniformly from these FENs, each checked when the set was made.
+    Book(Vec<String>),
+}
+
+impl OpeningRoots {
+    /// Reads one FEN per line, rejecting the set if any line does not parse.
+    pub fn read_book(fens: impl BufRead) -> Result<Self, String> {
+        let mut book = Vec::new();
+        for (index, line) in fens.lines().enumerate() {
+            let line = line.map_err(|e| format!("line {}: {e}", index + 1))?;
+            Board::from_fen(&line).map_err(|e| format!("line {}: {e}", index + 1))?;
+            book.push(line);
+        }
+        if book.is_empty() {
+            return Err("no positions".to_string());
+        }
+        Ok(Self::Book(book))
+    }
+
+    fn pick(&self, rng: &mut StdRng) -> Option<Board> {
+        match self {
+            Self::StartPosition => Some(Board::start()),
+            Self::Book(fens) => Board::from_fen(&fens[rng.gen_range(0..fens.len())]).ok(),
+        }
+    }
+}
+
 pub struct DatagenConfig {
     /// Created by the run; an existing file is never overwritten.
     pub output: PathBuf,
@@ -60,7 +90,8 @@ pub struct DatagenConfig {
     pub positions: u64,
     pub threads: usize,
     pub nodes: NodeLimit,
-    /// Uniformly random moves played from the start position before the engine takes over,
+    pub openings: OpeningRoots,
+    /// Uniformly random moves played from the opening root before the engine takes over,
     /// a count drawn uniformly from this range for each game.
     pub random_plies: RangeInclusive<usize>,
     pub keep_probability: KeepProbability,
@@ -286,8 +317,7 @@ impl Adjudicator {
     }
 }
 
-fn random_opening(rng: &mut StdRng, plies: usize) -> Option<Board> {
-    let mut board = Board::start();
+fn random_opening(rng: &mut StdRng, mut board: Board, plies: usize) -> Option<Board> {
     for _ in 0..plies {
         let mut moves = MoveList::new();
         board.generate_legal_moves(&mut moves);
@@ -323,8 +353,9 @@ fn play_training_game(
     threads: &mut SearchThreads,
     config: &DatagenConfig,
 ) -> Option<GameRecord> {
+    let root = config.openings.pick(rng)?;
     let plies = rng.gen_range(config.random_plies.clone());
-    let mut board = random_opening(rng, plies)?;
+    let mut board = random_opening(rng, root, plies)?;
     let (_, opening_score) = think(&board, tt, threads, config.nodes)?;
     if !matches!(opening_score, Score::Centipawns(cp) if cp.abs() <= MAX_OPENING_SCORE) {
         return None;
@@ -462,6 +493,7 @@ mod tests {
                 soft: 300,
                 hard: 3000,
             },
+            openings: OpeningRoots::StartPosition,
             random_plies: 8..=9,
             keep_probability: KeepProbability::ALL,
             seed: 1,
@@ -487,6 +519,32 @@ mod tests {
             assert!(i32::from(score).abs() <= MAX_KEPT_SCORE.get());
             assert!(["1.0", "0.5", "0.0"].contains(&fields[2]));
         }
+    }
+
+    #[test]
+    fn a_book_rejects_a_line_that_is_not_a_fen() {
+        let fens = "8/8/8/8/8/8/8/K6k w - - 0 1\nnot a fen\n";
+
+        let error = OpeningRoots::read_book(fens.as_bytes()).err();
+
+        assert!(error.is_some_and(|e| e.starts_with("line 2:")));
+    }
+
+    #[test]
+    fn an_empty_book_is_rejected() {
+        assert!(OpeningRoots::read_book(&b""[..]).is_err());
+    }
+
+    #[test]
+    fn games_from_a_book_start_at_one_of_its_positions() {
+        let fen = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3";
+        let openings = OpeningRoots::read_book(fen.as_bytes()).unwrap();
+        let mut rng = StdRng::seed_from_u64(1);
+
+        let root = openings.pick(&mut rng).unwrap();
+        let board = random_opening(&mut rng, root, 0).unwrap();
+
+        assert_eq!(board.to_fen(), fen);
     }
 
     #[test]

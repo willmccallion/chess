@@ -123,10 +123,13 @@ struct DatagenArgs {
     /// Nodes at which a search stops at once (defaults to 8x --soft-nodes)
     #[arg(long)]
     hard_nodes: Option<u64>,
-    /// Fewest random moves from the start position before the engine plays
+    /// File of FENs, one per line, to start games from instead of the start position
+    #[arg(long)]
+    openings: Option<std::path::PathBuf>,
+    /// Fewest random moves from the opening position before the engine plays
     #[arg(long, default_value_t = 8)]
     min_random_plies: usize,
-    /// Most random moves from the start position; each game draws a count uniformly between
+    /// Most random moves from the opening position; each game draws a count uniformly between
     #[arg(long, default_value_t = 9)]
     max_random_plies: usize,
     /// Chance that each eligible position is written, in (0, 1]
@@ -148,6 +151,7 @@ impl DatagenArgs {
             threads,
             soft_nodes,
             hard_nodes,
+            openings,
             min_random_plies,
             max_random_plies,
             keep_probability,
@@ -175,6 +179,7 @@ impl DatagenArgs {
                     .unwrap_or_else(|| soft_nodes.saturating_mul(8))
                     .max(soft_nodes.max(1)),
             },
+            openings: read_opening_roots(openings.as_deref()),
             random_plies: min_random_plies..=max_random_plies,
             keep_probability,
             seed,
@@ -427,6 +432,16 @@ impl ExtractOpeningsArgs {
             summary.positions_written, summary.games_read
         );
     }
+}
+
+fn read_opening_roots(path: Option<&std::path::Path>) -> chess::datagen::OpeningRoots {
+    let Some(path) = path else {
+        return chess::datagen::OpeningRoots::StartPosition;
+    };
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| chess::datagen::OpeningRoots::read_book(std::io::BufReader::new(file)))
+        .unwrap_or_else(|e| exit_with_error(&format!("reading openings {}: {e}", path.display())))
 }
 
 fn read_lines(path: &std::path::Path) -> std::io::Result<Vec<String>> {
