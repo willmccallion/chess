@@ -18,6 +18,7 @@ use rand::{Rng, SeedableRng};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -44,9 +45,9 @@ pub struct DatagenConfig {
     pub positions: u64,
     pub threads: usize,
     pub nodes: NodeLimit,
-    /// Uniformly random moves played from the start position before the engine takes over;
-    /// one more in half the games, so neither side always makes the last random move.
-    pub random_plies: usize,
+    /// Uniformly random moves played from the start position before the engine takes over,
+    /// a count drawn uniformly from this range for each game.
+    pub random_plies: RangeInclusive<usize>,
     pub seed: u64,
     pub hash_mb: usize,
 }
@@ -306,7 +307,7 @@ fn play_training_game(
     threads: &mut SearchThreads,
     config: &DatagenConfig,
 ) -> Option<GameRecord> {
-    let plies = config.random_plies + rng.gen_range(0..=1);
+    let plies = rng.gen_range(config.random_plies.clone());
     let mut board = random_opening(rng, plies)?;
     let (_, opening_score) = think(&board, tt, threads, config.nodes)?;
     if !matches!(opening_score, Score::Centipawns(cp) if cp.abs() <= MAX_OPENING_SCORE) {
@@ -444,7 +445,7 @@ mod tests {
                 soft: 300,
                 hard: 3000,
             },
-            random_plies: 8,
+            random_plies: 8..=9,
             seed: 1,
             hash_mb: 1,
         };

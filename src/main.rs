@@ -120,9 +120,12 @@ struct DatagenArgs {
     /// Nodes at which a search stops at once (defaults to 8x --soft-nodes)
     #[arg(long)]
     hard_nodes: Option<u64>,
-    /// Random moves from the start position before the engine plays (one more in half the games)
+    /// Fewest random moves from the start position before the engine plays
     #[arg(long, default_value_t = 8)]
-    random_plies: usize,
+    min_random_plies: usize,
+    /// Most random moves from the start position; each game draws a count uniformly between
+    #[arg(long, default_value_t = 9)]
+    max_random_plies: usize,
     /// Seed for the random openings (defaults to the clock)
     #[arg(long)]
     seed: Option<u64>,
@@ -139,10 +142,16 @@ impl DatagenArgs {
             threads,
             soft_nodes,
             hard_nodes,
-            random_plies,
+            min_random_plies,
+            max_random_plies,
             seed,
             hash,
         } = self;
+        if max_random_plies < min_random_plies {
+            exit_with_error(&format!(
+                "--max-random-plies {max_random_plies} is below --min-random-plies {min_random_plies}"
+            ));
+        }
         require_networks(cli);
         let seed = seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
@@ -159,7 +168,7 @@ impl DatagenArgs {
                     .unwrap_or_else(|| soft_nodes.saturating_mul(8))
                     .max(soft_nodes.max(1)),
             },
-            random_plies,
+            random_plies: min_random_plies..=max_random_plies,
             seed,
             hash_mb: hash.max(1),
         };
