@@ -637,12 +637,13 @@ impl Search<'_> {
 
     /// Makes `m` (pseudo-legal in the current position) unless it leaves the king in check.
     fn make_move(&mut self, m: Move, legality: &LegalityInfo) -> Option<Undo> {
+        // Before the legality check, so the entry has longer to arrive before the probe.
+        self.tt.prefetch(self.board.key_after(m));
         if !self.board.is_legal(m, legality) {
             return None;
         }
         let moved_piece = self.board.piece_on()[m.from.index()];
         let undo = self.board.make_move(m);
-        self.tt.prefetch(self.board.zobrist());
         self.stack[self.ply].current_move = Some(m);
         self.stack[self.ply].moved_piece = moved_piece;
         self.ply += 1;
