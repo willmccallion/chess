@@ -655,41 +655,83 @@ impl Board {
     #[inline]
     pub fn make_move(&mut self, m: Move) -> Undo {
         let moving = self.piece_on[m.from.index()];
-        let captured = if m.is_capture() {
-            self.piece_on[m.captured_square(self.turn)]
-        } else {
-            Piece::Empty
-        };
+        let captured = self.captured_by(m);
+        let key = self.key_after(m);
         let undo = self.undo_record(captured);
         self.plies_from_null += 1;
         let (eval_state, position) = self.eval_state_and_view();
         eval_state.push_move(position, m);
 
-        if let Some(ep) = self.en_passant.take() {
-            self.zobrist ^= zobrist::ZOB.ep_file[usize::from(ep.file())];
-        }
         self.move_pieces(m, moving, captured);
-        if m.is_double_push() {
-            let ep =
-                Square::from_file_rank(m.from.file(), u8::midpoint(m.from.rank(), m.to.rank()));
-            self.en_passant = Some(ep);
-            self.zobrist ^= zobrist::ZOB.ep_file[usize::from(ep.file())];
-        }
-
+        self.en_passant = m.is_double_push().then(|| {
+            Square::from_file_rank(m.from.file(), u8::midpoint(m.from.rank(), m.to.rank()))
+        });
         self.halfmove_clock = if moving.kind() == Some(PieceKind::Pawn) || m.is_capture() {
             0
         } else {
             self.halfmove_clock + 1
         };
-        self.update_castling_rights(moving, m);
+        self.castle = self.castling_rights_after(moving, m);
         self.all_pieces = self.color_bb[0] | self.color_bb[1];
-        self.zobrist ^= zobrist::ZOB.side;
+        self.zobrist = key;
         if self.turn == Color::Black {
             self.fullmove_number += 1;
         }
         self.turn = self.turn.other();
         self.history.push(self.zobrist);
         undo
+    }
+
+    /// The key of the position after `m`, pseudo-legal here, without making it.
+    #[inline(always)]
+    pub fn key_after(&self, m: Move) -> ZKey {
+        let keys = &zobrist::ZOB;
+        let moving = self.piece_on[m.from.index()];
+        let captured = self.captured_by(m);
+        let mut key = self.zobrist ^ keys.side;
+        if let Some(ep) = self.en_passant {
+            key ^= keys.ep_file[usize::from(ep.file())];
+        }
+        if m.is_double_push() {
+            key ^= keys.ep_file[usize::from(m.from.file())];
+        }
+        key ^= keys.piece_key(moving, m.from.index());
+        if !captured.is_empty() {
+            key ^= keys.piece_key(captured, m.captured_square(self.turn));
+        }
+        key ^= keys.piece_key(self.arriving_piece(m, moving), m.to.index());
+        if let Some((rook, rook_from, rook_to)) = self.castling_rook(m) {
+            key ^= keys.piece_key(rook, rook_from) ^ keys.piece_key(rook, rook_to);
+        }
+        let rights_before = keys.castle[(self.castle & 0xF) as usize];
+        let rights_after = keys.castle[(self.castling_rights_after(moving, m) & 0xF) as usize];
+        key ^ rights_before ^ rights_after
+    }
+
+    /// The piece `m` takes, or `Piece::Empty` for a quiet move.
+    #[inline(always)]
+    const fn captured_by(&self, m: Move) -> Piece {
+        if m.is_capture() {
+            self.piece_on[m.captured_square(self.turn)]
+        } else {
+            Piece::Empty
+        }
+    }
+
+    /// What lands on `m.to`: `moving`, or the piece it promotes to.
+    #[inline(always)]
+    fn arriving_piece(&self, m: Move, moving: Piece) -> Piece {
+        m.promotion()
+            .map_or(moving, |kind| Piece::from_kind(kind, self.turn))
+    }
+
+    /// The rook a castling move moves, with its from and to squares.
+    #[inline(always)]
+    fn castling_rook(&self, m: Move) -> Option<(Piece, usize, usize)> {
+        m.is_castle().then(|| {
+            let (rook_from, rook_to) = castling_rook_squares(m.from.index(), m.to.index());
+            (self.piece_on[rook_from], rook_from, rook_to)
+        })
     }
 
     /// What unmaking a move that takes `captured` needs to restore.
@@ -704,30 +746,24 @@ impl Board {
         }
     }
 
-    /// Moves `moving` for `m`, taking `captured` and moving the rook of a
-    /// castling, with the key, leaving `all_pieces` to the caller.
+    /// Moves `moving` for `m`, taking `captured` and moving the rook of a castling,
+    /// leaving the key and `all_pieces` to the caller.
     #[inline(always)]
     fn move_pieces(&mut self, m: Move, moving: Piece, captured: Piece) {
         self.remove_piece(moving, m.from.index());
         if !captured.is_empty() {
             self.remove_piece(captured, m.captured_square(self.turn));
         }
-        let arriving = m
-            .promotion()
-            .map_or(moving, |kind| Piece::from_kind(kind, self.turn));
-        self.put_piece(arriving, m.to.index());
-        if m.is_castle() {
-            let (rook_from, rook_to) = castling_rook_squares(m.from.index(), m.to.index());
-            let rook = self.piece_on[rook_from];
+        self.put_piece(self.arriving_piece(m, moving), m.to.index());
+        if let Some((rook, rook_from, rook_to)) = self.castling_rook(m) {
             self.remove_piece(rook, rook_from);
             self.put_piece(rook, rook_to);
         }
     }
 
-    /// Takes `piece` off `square`, leaving `all_pieces` to the caller.
+    /// Takes `piece` off `square`, leaving the key and `all_pieces` to the caller.
     #[inline(always)]
-    fn remove_piece(&mut self, piece: Piece, square: usize) {
-        self.zobrist ^= zobrist::ZOB.piece_key(piece, square);
+    const fn remove_piece(&mut self, piece: Piece, square: usize) {
         self.piece_on[square] = Piece::Empty;
         self.piece_bb[piece.index()] ^= 1u64 << square;
         if let Some(color) = piece.color() {
@@ -735,10 +771,9 @@ impl Board {
         }
     }
 
-    /// Puts `piece` on the empty `square`, leaving `all_pieces` to the caller.
+    /// Puts `piece` on the empty `square`, leaving the key and `all_pieces` to the caller.
     #[inline(always)]
-    fn put_piece(&mut self, piece: Piece, square: usize) {
-        self.zobrist ^= zobrist::ZOB.piece_key(piece, square);
+    const fn put_piece(&mut self, piece: Piece, square: usize) {
         self.piece_on[square] = piece;
         self.piece_bb[piece.index()] |= 1u64 << square;
         if let Some(color) = piece.color() {
@@ -746,21 +781,21 @@ impl Board {
         }
     }
 
-    /// Drops the rights `m` ends: a king move ends both of its side's, and a
-    /// move from or a capture on a rook's home square ends that rook's.
+    /// The castling rights left after `moving` makes `m`: a king move ends both of its
+    /// side's, and a move from or a capture on a rook's home square ends that rook's.
     #[inline(always)]
-    fn update_castling_rights(&mut self, moving: Piece, m: Move) {
-        self.zobrist ^= zobrist::ZOB.castle[(self.castle & 0xF) as usize];
+    const fn castling_rights_after(&self, moving: Piece, m: Move) -> u8 {
+        let mut castle = self.castle;
         match moving {
-            Piece::WK => self.castle &= !(WK_CASTLE | WQ_CASTLE),
-            Piece::BK => self.castle &= !(BK_CASTLE | BQ_CASTLE),
+            Piece::WK => castle &= !(WK_CASTLE | WQ_CASTLE),
+            Piece::BK => castle &= !(BK_CASTLE | BQ_CASTLE),
             _ => {}
         }
-        self.castle &= rights_kept_at(m.from.index());
+        castle &= rights_kept_at(m.from.index());
         if m.is_capture() {
-            self.castle &= rights_kept_at(m.to.index());
+            castle &= rights_kept_at(m.to.index());
         }
-        self.zobrist ^= zobrist::ZOB.castle[(self.castle & 0xF) as usize];
+        castle
     }
 
     pub const fn position_view(&self) -> PositionView<'_> {
