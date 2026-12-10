@@ -112,6 +112,7 @@ version = "1.0.0"
 dependencies = [
  "byteorder",
  "clap",
+ "libc",
  "rand",
  "ratatui",
 ]

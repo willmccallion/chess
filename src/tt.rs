@@ -168,8 +168,56 @@ struct Cluster {
     slots: [Slot; CLUSTER_SIZE],
 }
 
+/// Linux's transparent huge page size on x86-64.
+const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Clusters starting on a huge-page boundary, which the kernel is asked to back with huge
+/// pages: a probe anywhere in a large table then rarely misses the TLB as well as the cache.
+struct HugePageClusters {
+    /// Holds up to a huge page of unused clusters before `start`, to reach the boundary.
+    memory: Vec<Cluster>,
+    start: usize,
+}
+
+impl HugePageClusters {
+    fn new(len: usize) -> Self {
+        let page_clusters = HUGE_PAGE_BYTES / std::mem::size_of::<Cluster>();
+        let mut memory: Vec<Cluster> = Vec::with_capacity(len + page_clusters - 1);
+        // `align_offset` may decline to compute an offset; the table then just starts
+        // unaligned, on ordinary pages.
+        let start = match memory.as_ptr().align_offset(HUGE_PAGE_BYTES) {
+            offset if offset < page_clusters => offset,
+            _ => 0,
+        };
+        // Advised before the clusters are written, so their pages are faulted in huge.
+        advise_huge_pages(
+            memory.as_ptr().wrapping_add(start),
+            len * std::mem::size_of::<Cluster>(),
+        );
+        memory.resize_with(start + len, Cluster::default);
+        Self { memory, start }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[Cluster] {
+        &self.memory[self.start..]
+    }
+}
+
+/// Asks the kernel to back `bytes` from `start` with transparent huge pages. Only a hint:
+/// where it is refused (no THP support, or `start` unaligned) the memory keeps normal pages.
+#[cfg(target_os = "linux")]
+fn advise_huge_pages(start: *const Cluster, bytes: usize) {
+    // SAFETY: the range lies inside an allocation the caller owns, and MADV_HUGEPAGE only
+    // changes how its pages are backed, never their contents or validity.
+    let _refused = unsafe { libc::madvise(start.cast_mut().cast(), bytes, libc::MADV_HUGEPAGE) };
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn advise_huge_pages(_start: *const Cluster, _bytes: usize) {}
+
 struct TransTable {
-    clusters: Box<[Cluster]>,
+    clusters: HugePageClusters,
     age: AtomicU8,
 }
 
@@ -183,17 +231,17 @@ impl TransTable {
     fn with_mb(mb: usize) -> Self {
         let bytes = mb.saturating_mul(1024 * 1024);
         let cluster_count = (bytes / std::mem::size_of::<Cluster>()).max(1);
-        let clusters = (0..cluster_count).map(|_| Cluster::default()).collect();
         Self {
-            clusters,
+            clusters: HugePageClusters::new(cluster_count),
             age: AtomicU8::new(0),
         }
     }
 
     #[inline(always)]
     fn cluster(&self, key: ZKey) -> &Cluster {
-        let index = ((u128::from(key) * self.clusters.len() as u128) >> 64) as usize;
-        &self.clusters[index]
+        let clusters = self.clusters.as_slice();
+        let index = ((u128::from(key) * clusters.len() as u128) >> 64) as usize;
+        &clusters[index]
     }
 
     #[inline(always)]
@@ -288,7 +336,7 @@ impl SharedTransTable {
     }
 
     pub fn clear(&self) {
-        for cluster in &self.table.clusters {
+        for cluster in self.table.clusters.as_slice() {
             for slot in &cluster.slots {
                 slot.clear();
             }
@@ -302,8 +350,8 @@ impl SharedTransTable {
 
     /// Fill rate in permille, estimated from the first clusters.
     pub fn hashfull_permill(&self) -> u32 {
-        let sample =
-            &self.table.clusters[..self.table.clusters.len().min(HASHFULL_SAMPLE_CLUSTERS)];
+        let clusters = self.table.clusters.as_slice();
+        let sample = &clusters[..clusters.len().min(HASHFULL_SAMPLE_CLUSTERS)];
         let age = self.table.current_age();
         let filled = sample
             .iter()
@@ -326,6 +374,17 @@ mod tests {
     use super::*;
     use crate::types::Move;
     use crate::types::Square;
+
+    #[test]
+    fn a_table_starts_on_a_huge_page_and_holds_every_cluster_asked_for() {
+        let mb = 8;
+
+        let table = TransTable::with_mb(mb);
+
+        let clusters = table.clusters.as_slice();
+        assert_eq!(clusters.as_ptr().addr() % HUGE_PAGE_BYTES, 0);
+        assert_eq!(std::mem::size_of_val(clusters), mb * 1024 * 1024);
+    }
 
     #[test]
     fn stored_entry_round_trips_all_fields() {
