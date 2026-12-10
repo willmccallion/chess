@@ -19,7 +19,7 @@ pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
 /// Every king bucket's piece inputs, then the threat inputs.
 pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS + THREAT_INPUTS;
 /// Width of each perspective's accumulator.
-pub const HIDDEN: usize = 512;
+pub const HIDDEN: usize = 1024;
 /// Output layers, one per band of piece counts.
 pub const OUTPUT_BUCKETS: usize = 8;
 /// Quantisation of the first layer's weights and biases.
