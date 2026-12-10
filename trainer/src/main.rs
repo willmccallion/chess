@@ -21,7 +21,8 @@ struct Args {
     /// Name of this network; checkpoints are written as <net-id>-<superbatch>
     #[arg(long)]
     net_id: String,
-    #[arg(long, default_value_t = 40)]
+    /// Superbatches to train for; the learning rate reaches its floor at the last one
+    #[arg(long, default_value_t = 60)]
     superbatches: usize,
     /// Share of each target taken from the game result rather than the search score
     #[arg(long, default_value_t = WdlShare::DEFAULT.get())]
