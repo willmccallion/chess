@@ -10,13 +10,13 @@ mod validation;
 pub use accumulator::{AccumulatorStack, active_features};
 pub use network::{
     EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, NetLoadError, Network,
-    OUTPUT_BUCKETS, OutputBucket, PIECE_SQUARE_INPUTS, QA, QB,
+    OUTPUT_BUCKETS, OutputBucket, PIECE_SQUARE_INPUTS, Perspective, QA, QB,
 };
 pub use threats::{Army, MAX_THREATS, THREAT_INPUTS, THREAT_OFFSET, active_threats, hanging};
 pub use validation::{WdlShare, position_loss};
 
 use super::{Evaluator, IncrementalState, NetCache, PositionView};
-use crate::types::{Centipawns, Color, Move};
+use crate::types::{Centipawns, Move};
 use std::path::{Path, PathBuf};
 
 /// Network path baked in at build time from `CHESS_NNUE_OWN`, if it was set.
@@ -59,13 +59,22 @@ impl Evaluator for Network {
 
     fn evaluate(&self, state: &mut AccumulatorStack, position: PositionView) -> Centipawns {
         let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
-        let mut sums = [network::Column::ZERO; 2];
-        threats::add_threats(self, position, state.current(self, position), &mut sums);
-        let [white, black] = &sums;
-        match position.turn {
-            Color::White => self.output(white, black, bucket),
-            Color::Black => self.output(black, white, bucket),
-        }
+        let hanging = threats::hanging_pieces(position);
+        let (us, them) = (position.turn, position.turn.other());
+        let our_threats = threats::threats_seen_by(position, us, &hanging);
+        let their_threats = threats::threats_seen_by(position, them, &hanging);
+        let accumulators = state.current(self, position);
+        self.output(
+            Perspective {
+                accumulator: &accumulators[us as usize],
+                threats: our_threats.as_slice(),
+            },
+            Perspective {
+                accumulator: &accumulators[them as usize],
+                threats: their_threats.as_slice(),
+            },
+            bucket,
+        )
     }
 }
 
@@ -88,10 +97,10 @@ impl IncrementalState for AccumulatorStack {
 #[cfg(test)]
 mod tests {
     use super::accumulator::{KingView, feature_index};
-    use super::network::tests::net_bytes;
+    use super::network::tests::{net_bytes, without_threats};
     use super::*;
     use crate::board::Board;
-    use crate::types::{MoveList, PieceKind};
+    use crate::types::{Color, MoveList, PieceKind};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
@@ -259,7 +268,14 @@ mod tests {
             column
         });
         let bucket = OutputBucket::for_pieces(crowded.position_view().occupied.count_ones());
-        assert_eq!(cp, net.output(&summed[0], &summed[1], bucket));
+        assert_eq!(
+            cp,
+            net.output(
+                without_threats(&summed[0]),
+                without_threats(&summed[1]),
+                bucket
+            )
+        );
     }
 
     #[test]

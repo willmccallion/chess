@@ -4,9 +4,8 @@
 //! they are computed for each evaluation rather than kept on the accumulator stack.
 
 use super::accumulator::KingView;
-use super::network::{Column, KING_BUCKETS, Network, PIECE_SQUARE_INPUTS};
+use super::network::{KING_BUCKETS, PIECE_SQUARE_INPUTS};
 use crate::eval::PositionView;
-use crate::eval::simd::update_rows_from;
 use crate::magics;
 use crate::types::{Bitboard, Color, Piece, PieceKind, StackVec};
 
@@ -130,7 +129,7 @@ fn army_of(position: PositionView, color: Color) -> Army {
 }
 
 /// Squares of each side's hanging pieces, indexed by owner.
-fn hanging_pieces(position: PositionView) -> [Bitboard; 2] {
+pub(super) fn hanging_pieces(position: PositionView) -> [Bitboard; 2] {
     let white = army_of(position, Color::White);
     let black = army_of(position, Color::Black);
     hanging(&white, &black, position.occupied)
@@ -138,31 +137,17 @@ fn hanging_pieces(position: PositionView) -> [Bitboard; 2] {
 
 /// Threat inputs active in `position` from `perspective`.
 pub fn active_threats(position: PositionView, perspective: Color) -> StackVec<usize, MAX_THREATS> {
-    let view = KingView::of(position, perspective);
-    threat_features(position, perspective, view, &hanging_pieces(position))
+    threats_seen_by(position, perspective, &hanging_pieces(position))
 }
 
-/// `pieces` (the stack's accumulators, indexed by perspective) plus the threat inputs
-/// active in `position`, written to `out`.
-pub(super) fn add_threats(
-    net: &Network,
+/// Threat inputs from `perspective`, given each side's hanging pieces in `position`.
+pub(super) fn threats_seen_by(
     position: PositionView,
-    pieces: &[Column; 2],
-    out: &mut [Column; 2],
-) {
-    let attacked = hanging_pieces(position);
-    for perspective in [Color::White, Color::Black] {
-        let side = perspective as usize;
-        let view = KingView::of(position, perspective);
-        let threats = threat_features(position, perspective, view, &attacked);
-        update_rows_from(
-            &pieces[side].0,
-            &mut out[side].0,
-            net.feature_weights(),
-            threats.as_slice(),
-            &[],
-        );
-    }
+    perspective: Color,
+    hanging: &[Bitboard; 2],
+) -> StackVec<usize, MAX_THREATS> {
+    let view = KingView::of(position, perspective);
+    threat_features(position, perspective, view, hanging)
 }
 
 fn threat_features(

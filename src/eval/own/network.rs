@@ -2,7 +2,7 @@
 //! output layer.
 
 use super::threats::THREAT_INPUTS;
-use crate::eval::simd::screlu_dot;
+use crate::eval::simd::{OUTPUT_SUM_LANES, screlu_dot_with_rows};
 use crate::types::Centipawns;
 use std::fmt;
 use std::path::Path;
@@ -47,15 +47,12 @@ const _: () = assert!(
     MAX_BIAS_WEIGHT + (MAX_ACTIVE_FEATURES + 2) * MAX_FEATURE_WEIGHT <= i16::MAX as i32,
     "the accumulator can overflow i16"
 );
-/// Neurons per i32 partial sum of the output; the partial sums are added as i64.
-const OUTPUT_CHUNK: usize = 128;
-
 const _: () = assert!(
-    HIDDEN.is_multiple_of(OUTPUT_CHUNK),
-    "the hidden layer must split into whole output chunks"
+    HIDDEN.is_multiple_of(OUTPUT_SUM_LANES),
+    "the hidden layer must split into whole SIMD output tiles"
 );
 const _: () = assert!(
-    QA_I32 as i64 * QA_I32 as i64 * MAX_OUTPUT_WEIGHT as i64 * OUTPUT_CHUNK as i64
+    QA_I32 as i64 * QA_I32 as i64 * MAX_OUTPUT_WEIGHT as i64 * OUTPUT_SUM_LANES as i64
         <= i32::MAX as i64,
     "an output chunk's sum can overflow i32"
 );
@@ -108,6 +105,14 @@ impl OutputBucket {
     pub const fn index(self) -> usize {
         self.0
     }
+}
+
+/// One side's input to the output layer: its accumulator and the threat features to add
+/// to it.
+#[derive(Clone, Copy)]
+pub struct Perspective<'a> {
+    pub accumulator: &'a Column,
+    pub threats: &'a [usize],
 }
 
 /// One bucket's output layer.
@@ -235,26 +240,26 @@ impl Network {
         &self.feature_weights
     }
 
-    /// Centipawns for the side to move, from its accumulator and the other side's.
-    pub fn output(&self, us: &Column, them: &Column, bucket: OutputBucket) -> Centipawns {
+    /// Centipawns for the side to move, from its perspective and the other side's.
+    pub fn output(&self, us: Perspective, them: Perspective, bucket: OutputBucket) -> Centipawns {
         let layer = &self.output_layers[bucket.index()];
-        let sum = perspective_sum(us, &layer.weights[0]) + perspective_sum(them, &layer.weights[1]);
+        let sum = self.perspective_sum(us, &layer.weights[0])
+            + self.perspective_sum(them, &layer.weights[1]);
         let output = sum / i64::from(QA_I32) + i64::from(layer.bias);
         let cp = output * i64::from(EVAL_SCALE) / i64::from(QA_I32 * QB_I32);
         Centipawns::new(cp.clamp(-i64::from(MAX_EVAL_CP), i64::from(MAX_EVAL_CP)) as i32)
     }
-}
 
-/// `Σ SCReLU(activation) × weight` over one perspective's accumulator, summed chunk by
-/// chunk so that no partial sum can overflow i32.
-fn perspective_sum(activations: &Column, weights: &Column) -> i64 {
-    let (activation_chunks, _) = activations.0.as_chunks::<OUTPUT_CHUNK>();
-    let (weight_chunks, _) = weights.0.as_chunks::<OUTPUT_CHUNK>();
-    activation_chunks
-        .iter()
-        .zip(weight_chunks)
-        .map(|(a, w)| i64::from(screlu_dot(a, w, QA)))
-        .sum()
+    /// `Σ SCReLU(activation) × weight` over one perspective's accumulator and threats.
+    fn perspective_sum(&self, side: Perspective, weights: &Column) -> i64 {
+        screlu_dot_with_rows(
+            &side.accumulator.0,
+            self.feature_weights(),
+            side.threats,
+            &weights.0,
+            QA,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +316,13 @@ pub(super) mod tests {
 
     const BUCKET: usize = 5;
 
+    pub fn without_threats(accumulator: &Column) -> Perspective<'_> {
+        Perspective {
+            accumulator,
+            threats: &[],
+        }
+    }
+
     /// Bucket `BUCKET` has output weights 64 on our side and -32 on theirs and bias 1000;
     /// every other bucket is zero.
     fn net_with_one_live_bucket() -> Network {
@@ -333,7 +345,11 @@ pub(super) mod tests {
         us.0[2] = -40;
         them.0[0] = 100;
 
-        let cp = net.output(&us, &them, OutputBucket(BUCKET));
+        let cp = net.output(
+            without_threats(&us),
+            without_threats(&them),
+            OutputBucket(BUCKET),
+        );
 
         let sum = 2 * 255 * 255 * 64 - 100 * 100 * 32;
         let expected = (sum / QA_I32 + 1000) * EVAL_SCALE / (QA_I32 * QB_I32);
@@ -346,8 +362,16 @@ pub(super) mod tests {
         let mut us = Column::ZERO;
         us.0[0] = 255;
 
-        let live = net.output(&us, &Column::ZERO, OutputBucket(BUCKET));
-        let other = net.output(&us, &Column::ZERO, OutputBucket(BUCKET - 1));
+        let live = net.output(
+            without_threats(&us),
+            without_threats(&Column::ZERO),
+            OutputBucket(BUCKET),
+        );
+        let other = net.output(
+            without_threats(&us),
+            without_threats(&Column::ZERO),
+            OutputBucket(BUCKET - 1),
+        );
 
         assert_ne!(live, Centipawns::ZERO);
         assert_eq!(other, Centipawns::ZERO);
