@@ -272,12 +272,12 @@ python3 tools/nnue_check.py --stockfish "$STOCKFISH" --epd "$CHESS_BOOK_UHO" --c
 
 ### Our own network
 
-`--eval own` evaluates with a network trained from the engine's own self-play games, with nothing taken from Stockfish: a `(768 → 128)×2 → 1` perspective network (piece-square inputs, SCReLU) with 8 output layers chosen by piece count in the quantised format [bullet](https://github.com/jw1912/bullet) saves. The architecture and quantisation constants live in `src/eval/own/network.rs`, and the trainer reads them from there. The network file is read at runtime: `--own-net <file>` on the command line, the UCI option `OwnEvalFile`, or `$CHESS_NNUE_OWN` set at build time. Networks are kept out of git.
+`--eval own` evaluates with a network trained from the engine's own self-play games, with nothing taken from Stockfish: a `(1536 → 512)×2 → 1` perspective network (SCReLU) with 8 output layers chosen by piece count in the quantised format [bullet](https://github.com/jw1912/bullet) saves. Its inputs are the 768 piece-square features, mirrored so each side's king is on files a–d, plus 768 threat features that fire for each hanging piece: one attacked and undefended, or attacked by a cheaper piece. The architecture and quantisation constants live in `src/eval/own/network.rs`, and the trainer reads them from there. The network file is read at runtime: `--own-net <file>` on the command line, the UCI option `OwnEvalFile`, or `$CHESS_NNUE_OWN` set at build time. Networks are kept out of git.
 
 Training happens in generations. Generation 0's games are played by the bootstrap evaluation; each later generation's games are played by the previous network. The trainer is a separate Cargo project in `trainer/` with its own dev shell, which has CUDA and `bullet-utils` (`nix develop .#trainer`, or `direnv allow` in `trainer/`). Both pin the same bullet revision.
 
 ```bash
-# 1. Self-play positions as `<FEN> | <score> | <result>` lines (about 9M an hour on 28 threads)
+# 1. Self-play positions as `<FEN> | <score> | <result>` lines (about 6M an hour on 28 threads)
 target/release/chess --eval bootstrap datagen --out data/gen0.txt --positions 30000000
 
 # 2. In the trainer shell: convert to bulletformat and shuffle
@@ -291,16 +291,33 @@ cd trainer && cargo run --release -- ../data/gen0-shuffled.data --net-id gen0
 target/release/chess challenge target/release/chess target/release/chess \
   --e1-name gen0 --e2-name bootstrap \
   --e1-option OwnBook=false --e1-option Evaluator=own \
-  --e1-option OwnEvalFile=trainer/checkpoints/gen0-40/quantised.bin \
+  --e1-option OwnEvalFile=trainer/checkpoints/gen0-60/quantised.bin \
   --e2-option OwnBook=false --e2-option Evaluator=bootstrap \
   --time 10000 --inc 100 --rounds 2000 --concurrency 8 --openings "$CHESS_BOOK_UHO"
 
 # 5. The next generation's games, played by the new network
-target/release/chess --eval own --own-net trainer/checkpoints/gen0-40/quantised.bin \
-  datagen --out data/gen1.txt --positions 50000000
+target/release/chess --eval own --own-net trainer/checkpoints/gen0-60/quantised.bin \
+  datagen --out data/gen1a.txt --positions 25000000
 ```
 
 `bullet-utils interleave` merges shuffled files, so a generation can also train on earlier generations' data.
+
+Once a generation's self-play files (`data/gen<N>a.txt`, `data/gen<N>b.txt`, …) are written, `tools/next-gen.sh` does the rest in one go: it holds out a million positions as `data/val-gen<N>.txt`, converts and shuffles the others, mixes them with every earlier generation, trains, compares held-out loss with a baseline network and plays an SPRT match against it, logged to `data/<new>-vs-<baseline>.log`. Run it inside `nix develop`, from the directory holding `data/`:
+
+```bash
+tools/next-gen.sh 12 gen12-h512 trainer/checkpoints/gen10-h512-40/quantised.bin
+```
+
+Datagen starts each game from the start position after 8 or 9 random moves by default. `--min-random-plies` and `--max-random-plies` set the range of random moves, `--keep-probability` writes only a sample of each game's positions, and `--openings <file>` starts games from a file of FENs instead. `chess extract-openings` makes such a file from human games, one position per game a few moves in, reading only the moves of a Lichess database export. Leave out the match openings so they stay unseen:
+
+```bash
+curl -s https://database.lichess.org/standard/lichess_db_standard_rated_2024-01.pgn.zst | zstd -dc |
+  target/release/chess extract-openings - --out data/lichess-openings.fen --exclude "$CHESS_BOOK_UHO"
+target/release/chess --eval own --own-net <net> datagen --out data/gen12a.txt \
+  --openings data/lichess-openings.fen --min-random-plies 0 --max-random-plies 2
+```
+
+`tools/pgo-build.sh <net>` builds a profile-guided release binary, a few percent faster, by profiling searches and self-play with that network.
 
 bullet does not compute a validation loss, so `validate` does: it scores networks on held-out positions with the same target and loss bullet trains on, using the engine's quantised inference. A network that fits its training data better but held-out positions worse is overfitting, which shows before any games are played. Keep the held-out lines out of training, e.g. by training on the rest of the file:
 
