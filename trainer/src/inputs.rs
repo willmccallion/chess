@@ -1,25 +1,15 @@
 //! The engine's inputs as bullet reads them: mirrored piece-square inputs per king bucket,
-//! as `ChessBucketsMirrored` gives them, a factoriser input for each piece shared by every
-//! king bucket, then the attacker-target threat inputs. The piece and factoriser inputs
-//! train one weight tensor and the threats another, so each can be clipped to the range
-//! the engine stores it in.
+//! as `ChessBucketsMirrored` gives them, then the attacker-target threat inputs.
 
 use bullet::game::formats::bulletformat::ChessBoard;
 use bullet::game::inputs::{ChessBucketsMirrored, SparseInputType};
 use chess::eval::PositionView;
 use chess::eval::full_threats::active_threat_features;
-use chess::eval::own::{
-    KING_BUCKET_LAYOUT, MAX_ACTIVE_THREATS, PIECE_INPUTS, PIECE_SQUARE_INPUTS, THREAT_INPUTS,
-};
+use chess::eval::own::{KING_BUCKET_LAYOUT, MAX_ACTIVE_THREATS, PIECE_INPUTS, THREAT_INPUTS};
 use chess::types::{Bitboard, Color, Piece};
 
-/// Where the factoriser inputs start: one per piece-square input of a single king bucket,
-/// after the bucketed ones, so that trained weights fold back into the engine's.
-pub const FACTORISER_OFFSET: usize = PIECE_INPUTS;
-/// Inputs trained by the piece weight tensor: the bucketed pieces and the factoriser.
-pub const PIECE_TRAINING_INPUTS: usize = FACTORISER_OFFSET + PIECE_SQUARE_INPUTS;
-/// Where the threat inputs start, after every input of the piece tensor.
-pub const THREAT_OFFSET: usize = PIECE_TRAINING_INPUTS;
+/// Where the threat inputs start, after every king bucket's piece inputs.
+pub const THREAT_OFFSET: usize = PIECE_INPUTS;
 /// Every input bullet trains on.
 pub const TRAINING_INPUTS: usize = THREAT_OFFSET + THREAT_INPUTS;
 /// Most pieces a training position holds.
@@ -93,22 +83,15 @@ impl SparseInputType for PiecesAndThreats {
         TRAINING_INPUTS
     }
 
-    /// Every piece's input and its factoriser input, and every threat a game's position
-    /// can hold.
+    /// Every piece's input and every threat a game's position can hold.
     fn max_active(&self) -> usize {
-        2 * MAX_PIECES + MAX_ACTIVE_THREATS
+        MAX_PIECES + MAX_ACTIVE_THREATS
     }
 
     /// Both sides see the same attacker-target pairs, so their threat lists are as long as
     /// each other and pair up slot by slot.
     fn map_features<F: FnMut(usize, usize)>(&self, pos: &ChessBoard, mut f: F) {
-        self.pieces.map_features(pos, |stm, ntm| {
-            f(stm, ntm);
-            f(
-                FACTORISER_OFFSET + stm % PIECE_SQUARE_INPUTS,
-                FACTORISER_OFFSET + ntm % PIECE_SQUARE_INPUTS,
-            );
-        });
+        self.pieces.map_features(pos, &mut f);
         let (stm_threats, ntm_threats) = threat_inputs(pos);
         for (stm, ntm) in stm_threats.into_iter().zip(ntm_threats) {
             f(stm, ntm);
@@ -116,13 +99,11 @@ impl SparseInputType for PiecesAndThreats {
     }
 
     fn shorthand(&self) -> String {
-        format!("{}+threats+factoriser", self.pieces.shorthand())
+        format!("{}+threats", self.pieces.shorthand())
     }
 
     fn description(&self) -> String {
-        "Mirrored king-bucketed piece-square inputs with a factoriser shared by the king \
-         buckets, and attacker-target threat inputs"
-            .to_string()
+        "Mirrored king-bucketed piece-square inputs and attacker-target threat inputs".to_string()
     }
 }
 
