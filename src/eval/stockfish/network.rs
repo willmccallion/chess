@@ -8,9 +8,9 @@ use super::arch::{
 };
 use super::features::{active_psq_features, active_threat_features};
 use super::net_file::{FeatureTransformer, LayerStack, Network, ThreatWeights};
-use super::simd::{dot_u8_i8, pairwise_clipped_product, sparse_affine_16};
 use crate::board::Board;
 use crate::eval::PositionView;
+use crate::eval::layer_simd::{dot_u8_i8, pairwise_clipped_product, sparse_affine_16};
 use crate::types::Color;
 
 /// One perspective's accumulated first-layer sums.

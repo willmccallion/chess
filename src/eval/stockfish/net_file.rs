@@ -4,7 +4,7 @@ use super::arch::{
     FC0_OUTPUTS, FC1_INPUTS_PADDED, FC1_OUTPUTS, LAYER_STACKS, PSQ_DIMENSIONS, PSQT_BUCKETS,
     THREAT_DIMENSIONS,
 };
-use super::simd::scramble_for_sparse;
+use crate::eval::layer_simd::scramble_for_sparse;
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::fmt;
 use std::fs::File;
@@ -66,7 +66,7 @@ pub struct FeatureTransformer {
 /// One of the eight output networks, selected by piece count.
 pub struct LayerStack {
     pub fc0_biases: [i32; FC0_OUTPUTS],
-    /// First-layer weights in the layout `simd::sparse_affine_16` reads.
+    /// First-layer weights in the layout `layer_simd::sparse_affine_16` reads.
     pub fc0_sparse: Vec<i8>,
     pub fc1_biases: [i32; FC1_OUTPUTS],
     /// `[output][input]`, padded input width.

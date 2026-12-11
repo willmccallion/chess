@@ -5,7 +5,6 @@ mod arch;
 pub mod features;
 pub mod net_file;
 pub mod network;
-pub mod simd;
 pub mod threat_delta;
 pub mod trace;
 

@@ -2,6 +2,7 @@
 //! incremental state in an [`EvalState`] and updates it on every make and unmake.
 
 pub mod bootstrap;
+mod layer_simd;
 pub mod own;
 mod simd;
 #[cfg(feature = "stockfish-nnue")]
