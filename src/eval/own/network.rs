@@ -128,7 +128,8 @@ struct LayerStack {
     /// First-layer weights in the layout `sparse_affine_16` reads.
     l1_weights: Box<[i8]>,
     l1_bias: [f32; L1],
-    l2_weights: [[f32; L1]; L2],
+    /// Input by input, so each input's contribution to every output is one vector step.
+    l2_weights_by_input: [[f32; L2]; L1],
     l2_bias: [f32; L2],
     l3_weights: [f32; L2],
     l3_bias: f32,
@@ -140,9 +141,13 @@ impl LayerStack {
         let sums = sparse_affine_16(activations, &self.l1_weights, &[0; L1]);
         let hidden: [f32; L1] =
             std::array::from_fn(|i| screlu(sums[i] as f32 * L1_DEQUANTISE + self.l1_bias[i]));
-        let hidden: [f32; L2] =
-            std::array::from_fn(|j| screlu(dot(&self.l2_weights[j], &hidden) + self.l2_bias[j]));
-        dot(&self.l3_weights, &hidden) + self.l3_bias
+        let mut sums = self.l2_bias;
+        for (&input, weights) in hidden.iter().zip(&self.l2_weights_by_input) {
+            for (sum, &weight) in sums.iter_mut().zip(weights) {
+                *sum += input * weight;
+            }
+        }
+        dot(&self.l3_weights, &sums.map(screlu)) + self.l3_bias
     }
 }
 
@@ -152,8 +157,24 @@ fn screlu(x: f32) -> f32 {
     clipped * clipped
 }
 
-fn dot<const N: usize>(a: &[f32; N], b: &[f32; N]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+/// Lanes of independent partial sums in `dot`, one vector register's worth.
+const DOT_LANES: usize = 8;
+const _: () = assert!(L2.is_multiple_of(DOT_LANES), "dot sums whole vectors");
+
+/// Summed in `DOT_LANES` independent lanes, so the adds need not wait on one another.
+fn dot(a: &[f32; L2], b: &[f32; L2]) -> f32 {
+    let mut lanes = [0.0; DOT_LANES];
+    for (a, b) in a
+        .as_chunks::<DOT_LANES>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<DOT_LANES>().0)
+    {
+        for ((lane, &x), &y) in lanes.iter_mut().zip(a).zip(b) {
+            *lane += x * y;
+        }
+    }
+    lanes.iter().sum()
 }
 
 /// Both perspectives' activations, aligned for SIMD loads.
@@ -297,7 +318,9 @@ impl Network {
             .map(|b| LayerStack {
                 l1_weights: scramble_for_sparse(&l1_weights[b], L1_INPUTS, L1).into(),
                 l1_bias: l1_biases[b],
-                l2_weights: l2_weights[b],
+                l2_weights_by_input: std::array::from_fn(|i| {
+                    std::array::from_fn(|o| l2_weights[b][o][i])
+                }),
                 l2_bias: l2_biases[b],
                 l3_weights: l3_weights[b],
                 l3_bias: l3_biases[b],
