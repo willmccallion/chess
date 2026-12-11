@@ -1,9 +1,11 @@
 //! Which attacker-target relations a move creates and destroys, for incremental
 //! `FullThreats` updates.
 //!
-//! The move is replayed as single-piece removals and placements on a lightweight copy of
-//! the position. Each step reports the threats of and against the piece, plus the slider
-//! rays it opens (removal) or closes (placement).
+//! The move is replayed as single-piece removals, placements and, for a capture, a
+//! replacement on a lightweight copy of the position. Each step reports the threats of and
+//! against the piece, plus the slider rays a removal opens or a placement closes. A
+//! relation can still be both added and removed, as when a pawn steps between a rook and
+//! the piece the rook saw through the pawn's square; the two changes cancel in the sums.
 
 use super::{SfPiece, threat_index};
 use crate::eval::{Change, FeatureChanges, PositionView};
@@ -60,6 +62,31 @@ const fn is_slider(piece: Piece) -> bool {
         piece.kind(),
         Some(PieceKind::Bishop | PieceKind::Rook | PieceKind::Queen)
     )
+}
+
+/// The squares a rook and a bishop on one square reach, given the occupied squares.
+struct Rays {
+    rook: Bitboard,
+    bishop: Bitboard,
+}
+
+impl Rays {
+    fn from(sq: usize, occupied: Bitboard) -> Self {
+        Self {
+            rook: magics::get_rook_attacks(sq, occupied),
+            bishop: magics::get_bishop_attacks(sq, occupied),
+        }
+    }
+
+    /// Squares `piece` on this square attacks.
+    fn reached_by(&self, piece: Piece, sq: usize) -> Bitboard {
+        match piece.kind() {
+            Some(PieceKind::Bishop) => self.bishop,
+            Some(PieceKind::Rook) => self.rook,
+            Some(PieceKind::Queen) => self.rook | self.bishop,
+            _ => attacks_of(piece, sq, 0),
+        }
+    }
 }
 
 fn attacks_of(piece: Piece, sq: usize, occupied: Bitboard) -> Bitboard {
@@ -125,47 +152,52 @@ impl<'b> Replay<'b> {
             .fold(0, |acc, bb| acc | bb)
     }
 
-    /// Pieces of either color attacking `sq`.
-    fn attackers_of(&self, sq: usize) -> Bitboard {
-        let occupied = self.occupied;
+    /// Pieces of either color attacking `sq`, whose rays reach `rays`.
+    fn attackers_of(&self, sq: usize, rays: &Rays) -> Bitboard {
         (magics::knight_attacks_from(sq) & self.pieces(&[Piece::WN, Piece::BN]))
             | (magics::king_attacks_from(sq) & self.pieces(&[Piece::WK, Piece::BK]))
             | (magics::BLACK_PAWN_ATTACKS[sq] & self.piece_bb[Piece::WP.index()])
             | (magics::WHITE_PAWN_ATTACKS[sq] & self.piece_bb[Piece::BP.index()])
-            | (magics::get_rook_attacks(sq, occupied)
-                & self.pieces(&[Piece::WR, Piece::BR, Piece::WQ, Piece::BQ]))
-            | (magics::get_bishop_attacks(sq, occupied)
-                & self.pieces(&[Piece::WB, Piece::BB, Piece::WQ, Piece::BQ]))
+            | (rays.rook & self.pieces(&[Piece::WR, Piece::BR, Piece::WQ, Piece::BQ]))
+            | (rays.bishop & self.pieces(&[Piece::WB, Piece::BB, Piece::WQ, Piece::BQ]))
     }
 
-    /// The first piece behind `sq` on the line from the slider on `slider_sq`.
-    fn piece_behind(&self, slider_sq: usize, sq: usize) -> Option<usize> {
+    /// The first piece behind `sq`, whose rays reach `rays`, on the line from the slider on
+    /// `slider_sq`.
+    fn piece_behind(&self, slider_sq: usize, sq: usize, rays: &Rays) -> Option<usize> {
         let line = crate::legality::line_through(slider_sq, sq);
-        let from_sq = magics::get_rook_attacks(sq, self.occupied)
-            | magics::get_bishop_attacks(sq, self.occupied);
-        let behind = line & from_sq & self.occupied & !(1u64 << slider_sq);
+        let behind = line & (rays.rook | rays.bishop) & self.occupied & !(1u64 << slider_sq);
         (behind != 0).then(|| behind.trailing_zeros() as usize)
     }
 
-    /// Reports every relation involving the piece on `sq`: as added after
-    /// placing it, or as removed before removing it.
-    fn report_piece(&self, sq: usize, change: Change, out: &mut ThreatDeltas) {
+    /// Reports every relation involving the piece on `sq`: as added after placing it, or as
+    /// removed before removing it, with the slider rays through `sq` opening or closing
+    /// when its `occupancy` changes.
+    fn report_piece(
+        &self,
+        sq: usize,
+        change: Change,
+        occupancy: Occupancy,
+        out: &mut ThreatDeltas,
+    ) {
         let piece = self.piece_at(sq);
-        let mut targets = attacks_of(piece, sq, self.occupied) & self.occupied;
+        let rays = Rays::from(sq, self.occupied);
+        let mut targets = rays.reached_by(piece, sq) & self.occupied;
         while targets != 0 {
             let to = targets.trailing_zeros() as usize;
             targets &= targets - 1;
             out.push(delta(piece, sq, self.piece_at(to), to, change));
         }
 
-        let mut attackers = self.attackers_of(sq);
+        let mut attackers = self.attackers_of(sq, &rays);
         while attackers != 0 {
             let from = attackers.trailing_zeros() as usize;
             attackers &= attackers - 1;
             let attacker = self.piece_at(from);
             out.push(delta(attacker, from, piece, sq, change));
-            if is_slider(attacker)
-                && let Some(behind) = self.piece_behind(from, sq)
+            if occupancy == Occupancy::Changes
+                && is_slider(attacker)
+                && let Some(behind) = self.piece_behind(from, sq, &rays)
             {
                 out.push(delta(
                     attacker,
@@ -179,14 +211,29 @@ impl<'b> Replay<'b> {
     }
 
     fn remove(&mut self, sq: usize, out: &mut ThreatDeltas) {
-        self.report_piece(sq, Change::Remove, out);
+        self.report_piece(sq, Change::Remove, Occupancy::Changes, out);
         self.set(sq, Piece::Empty);
     }
 
     fn put(&mut self, sq: usize, piece: Piece, out: &mut ThreatDeltas) {
         self.set(sq, piece);
-        self.report_piece(sq, Change::Add, out);
+        self.report_piece(sq, Change::Add, Occupancy::Changes, out);
     }
+
+    /// Swaps the piece on `sq` for `piece`; the square stays occupied, so no ray through it
+    /// opens or closes.
+    fn replace(&mut self, sq: usize, piece: Piece, out: &mut ThreatDeltas) {
+        self.report_piece(sq, Change::Remove, Occupancy::Stays, out);
+        self.set(sq, piece);
+        self.report_piece(sq, Change::Add, Occupancy::Stays, out);
+    }
+}
+
+/// Whether a step changes whether its square is occupied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Occupancy {
+    Changes,
+    Stays,
 }
 
 const fn delta(
@@ -214,21 +261,22 @@ pub fn record_move(position: PositionView, m: Move, out: &mut ThreatDeltas) {
     let turn = position.turn;
     let mut replay = Replay::new(position);
 
-    replay.remove(from, out);
-    if m.is_capture() {
-        let captured_sq = match (m.is_en_passant(), turn) {
-            (true, Color::White) => to - 8,
-            (true, Color::Black) => to + 8,
-            (false, _) => to,
-        };
-        if !replay.piece_at(captured_sq).is_empty() {
-            replay.remove(captured_sq, out);
-        }
-    }
     let placed = m
         .promotion()
         .map_or(moving, |kind| Piece::from_kind(kind, turn));
-    replay.put(to, placed, out);
+    replay.remove(from, out);
+    if m.is_en_passant() {
+        let captured_sq = match turn {
+            Color::White => to - 8,
+            Color::Black => to + 8,
+        };
+        replay.remove(captured_sq, out);
+        replay.put(to, placed, out);
+    } else if m.is_capture() {
+        replay.replace(to, placed, out);
+    } else {
+        replay.put(to, placed, out);
+    }
 
     if m.is_castle() {
         let (rook_from, rook_to) = castling_rook_squares(from, to);
@@ -236,35 +284,6 @@ pub fn record_move(position: PositionView, m: Move, out: &mut ThreatDeltas) {
         replay.remove(rook_from, out);
         replay.put(rook_to, rook, out);
     }
-    cancel_opposites(out);
-}
-
-/// Drops relations that the replay both removed and re-added (or the reverse).
-fn cancel_opposites(deltas: &mut ThreatDeltas) {
-    let list = deltas.list.as_mut_slice();
-    let mut len = list.len();
-    let mut i = 0;
-    while i < len {
-        let d = list[i];
-        let opposite = (i + 1..len).find(|&j| {
-            let o = list[j];
-            o.action != d.action
-                && o.from == d.from
-                && o.to == d.to
-                && o.attacker == d.attacker
-                && o.attacked == d.attacked
-        });
-        match opposite {
-            Some(j) => {
-                list[j] = list[len - 1];
-                len -= 1;
-                list[i] = list[len - 1];
-                len -= 1;
-            }
-            None => i += 1,
-        }
-    }
-    deltas.list.truncate(len);
 }
 
 /// The input features `deltas` add and remove, seen from `perspective`, whose king is on
