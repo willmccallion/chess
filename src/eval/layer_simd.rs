@@ -2,6 +2,7 @@
 //! turns accumulators into 8-bit activations, and 8-bit dense and sparse affine layers. The
 //! accumulator kernels are in `crate::eval::simd`.
 
+use crate::eval::simd::{WeightRows, update_rows};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m256i, _mm_add_epi16, _mm_loadu_si128, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi16,
@@ -117,6 +118,7 @@ fn dot_u8_i8_avx2(input: &[u8], weights: &[i8]) -> i32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairwiseRounding {
     /// Toward zero, as Stockfish does.
+    #[cfg_attr(not(feature = "stockfish-nnue"), allow(dead_code))]
     Down,
     /// To the nearest integer, so the activations carry no downward bias.
     Nearest,
@@ -149,12 +151,45 @@ pub fn pairwise_clipped_product(
             a = a.wrapping_add(ta[j]);
             b = b.wrapping_add(tb[j]);
         }
-        let product = i32::from(a.clamp(0, clip)) * i32::from(b.clamp(0, clip));
-        out[j] = match rounding {
-            PairwiseRounding::Down => product / 512,
-            PairwiseRounding::Nearest => (product + 256) / 512,
-        } as u8;
+        out[j] = pairwise_scalar(a, b, clip, rounding);
     }
+}
+
+/// Pairwise product of the clipped halves of `acc` plus rows `adds` of `rows`: the
+/// accumulator's first half times its second, with extra features added on the way, so the
+/// sum is never stored. `out` holds one activation per pair, `N / 2`.
+pub fn pairwise_with_rows<const N: usize, W: WeightRows<N> + ?Sized>(
+    acc: &[i16; N],
+    rows: &W,
+    adds: &[usize],
+    clip: i16,
+    rounding: PairwiseRounding,
+    out: &mut [u8],
+) {
+    let half = N / 2;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if half.is_multiple_of(32)
+        && out.len() == half
+        && adds.iter().all(|&row| row < rows.row_count())
+    {
+        // SAFETY: AVX2 is enabled at compile time, every row is in range, and both halves
+        // and `out` split into whole blocks of 32 lanes.
+        unsafe { pairwise_with_rows_avx2(acc, rows, adds, clip, rounding, out) };
+        return;
+    }
+    let mut summed = *acc;
+    update_rows(&mut summed, rows, adds, &[]);
+    let (first, second) = summed.split_at(half);
+    pairwise_clipped_product(first, second, None, clip, rounding, out);
+}
+
+fn pairwise_scalar(a: i16, b: i16, clip: i16, rounding: PairwiseRounding) -> u8 {
+    let product = i32::from(a.clamp(0, clip)) * i32::from(b.clamp(0, clip));
+    let rounded = match rounding {
+        PairwiseRounding::Down => product / 512,
+        PairwiseRounding::Nearest => (product + 256) / 512,
+    };
+    rounded as u8
 }
 
 /// # Safety
@@ -173,40 +208,79 @@ unsafe fn pairwise_clipped_product_avx2(
     // SAFETY: every load and store covers lanes j..j + 32 with j + 32 <= out.len(), which
     // the caller guarantees is within each slice.
     unsafe {
-        let zero = _mm256_setzero_si256();
-        let max = _mm256_set1_epi16(clip);
         let load = |slice: &[i16], j: usize| _mm256_loadu_si256(slice.as_ptr().add(j).cast());
         for j in (0..out.len()).step_by(32) {
-            let mut a0 = load(first, j);
-            let mut a1 = load(first, j + 16);
-            let mut b0 = load(second, j);
-            let mut b1 = load(second, j + 16);
+            let mut a = [load(first, j), load(first, j + 16)];
+            let mut b = [load(second, j), load(second, j + 16)];
             if let Some((ta, tb)) = threats {
-                a0 = _mm256_add_epi16(a0, load(ta, j));
-                a1 = _mm256_add_epi16(a1, load(ta, j + 16));
-                b0 = _mm256_add_epi16(b0, load(tb, j));
-                b1 = _mm256_add_epi16(b1, load(tb, j + 16));
+                a = [0, 16].map(|k| _mm256_add_epi16(a[k / 16], load(ta, j + k)));
+                b = [0, 16].map(|k| _mm256_add_epi16(b[k / 16], load(tb, j + k)));
             }
-            // clip(a) << 7 times min(b, clip), keeping the high half, is clip(a) * clip(b) / 512
-            // rounded down whenever b >= 0; clip(a) << 6 through mulhrs rounds it to nearest.
-            // For b < 0 either is at most 0, and packus turns it into 0.
-            let a0 = _mm256_max_epi16(_mm256_min_epi16(a0, max), zero);
-            let a1 = _mm256_max_epi16(_mm256_min_epi16(a1, max), zero);
-            let (b0, b1) = (_mm256_min_epi16(b0, max), _mm256_min_epi16(b1, max));
-            let (p0, p1) = match rounding {
-                PairwiseRounding::Down => (
-                    _mm256_mulhi_epi16(_mm256_slli_epi16(a0, 7), b0),
-                    _mm256_mulhi_epi16(_mm256_slli_epi16(a1, 7), b1),
-                ),
-                PairwiseRounding::Nearest => (
-                    _mm256_mulhrs_epi16(_mm256_slli_epi16(a0, 6), b0),
-                    _mm256_mulhrs_epi16(_mm256_slli_epi16(a1, 6), b1),
-                ),
-            };
-            let packed = _mm256_packus_epi16(p0, p1);
-            let ordered = _mm256_permute4x64_epi64(packed, 0b11_01_10_00);
-            _mm256_storeu_si256(out.as_mut_ptr().add(j).cast(), ordered);
+            let products = pairwise_block(a, b, clip, rounding);
+            _mm256_storeu_si256(out.as_mut_ptr().add(j).cast(), products);
         }
+    }
+}
+
+/// # Safety
+/// AVX2 must be available, every row must be < `rows.row_count()`, `N / 2` must be a
+/// multiple of 32 and `out.len()` must be `N / 2`.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn pairwise_with_rows_avx2<const N: usize, W: WeightRows<N> + ?Sized>(
+    acc: &[i16; N],
+    rows: &W,
+    adds: &[usize],
+    clip: i16,
+    rounding: PairwiseRounding,
+    out: &mut [u8],
+) {
+    let half = N / 2;
+    // SAFETY: lanes j..j + 32 and half + j..half + j + 32 lie inside `acc` and every row
+    // because j + 32 <= half; the store covers j..j + 32 inside `out`; the caller
+    // guarantees AVX2 and in-range rows.
+    unsafe {
+        let lanes = |base: usize| {
+            let mut regs =
+                [base, base + 16].map(|lane| _mm256_loadu_si256(acc.as_ptr().add(lane).cast()));
+            for &row in adds {
+                regs = [0, 1].map(|k| _mm256_add_epi16(regs[k], rows.load(row, base + 16 * k)));
+            }
+            regs
+        };
+        for j in (0..half).step_by(32) {
+            let products = pairwise_block(lanes(j), lanes(half + j), clip, rounding);
+            _mm256_storeu_si256(out.as_mut_ptr().add(j).cast(), products);
+        }
+    }
+}
+
+/// 32 pairwise products, in lane order, of the 16-lane registers `a` and `b`.
+///
+/// # Safety
+/// AVX2 must be available.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn pairwise_block(
+    a: [__m256i; 2],
+    b: [__m256i; 2],
+    clip: i16,
+    rounding: PairwiseRounding,
+) -> __m256i {
+    // SAFETY: the caller guarantees AVX2.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let max = _mm256_set1_epi16(clip);
+        // clip(a) << 7 times min(b, clip), keeping the high half, is clip(a) * clip(b) / 512
+        // rounded down whenever b >= 0; clip(a) << 6 through mulhrs rounds it to nearest.
+        // For b < 0 either is at most 0, and packus turns it into 0.
+        let a = a.map(|a| _mm256_max_epi16(_mm256_min_epi16(a, max), zero));
+        let b = b.map(|b| _mm256_min_epi16(b, max));
+        let [p0, p1] = [0, 1].map(|k| match rounding {
+            PairwiseRounding::Down => _mm256_mulhi_epi16(_mm256_slli_epi16(a[k], 7), b[k]),
+            PairwiseRounding::Nearest => _mm256_mulhrs_epi16(_mm256_slli_epi16(a[k], 6), b[k]),
+        });
+        _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0b11_01_10_00)
     }
 }
 
@@ -381,6 +455,25 @@ mod tests {
                 } as u8;
                 assert_eq!(fast[j], expected, "lane {j}, {rounding:?}");
             }
+        }
+    }
+
+    #[test]
+    fn pairwise_with_rows_matches_summing_the_rows_first() {
+        const N: usize = 128;
+        let acc: [i16; N] = std::array::from_fn(|i| (i * 37 % 600) as i16 - 200);
+        let rows: Vec<i16> = (0..N * 5).map(|i| (i * 29 % 160) as i16 - 80).collect();
+        let adds = [4usize, 0, 2];
+        for rounding in [PairwiseRounding::Down, PairwiseRounding::Nearest] {
+            let mut fused = [0u8; N / 2];
+            pairwise_with_rows(&acc, rows.as_slice(), &adds, 255, rounding, &mut fused);
+
+            let mut summed = acc;
+            update_rows(&mut summed, rows.as_slice(), &adds, &[]);
+            let expected: Vec<u8> = (0..N / 2)
+                .map(|j| pairwise_scalar(summed[j], summed[j + N / 2], 255, rounding))
+                .collect();
+            assert_eq!(fused.as_slice(), expected.as_slice(), "{rounding:?}");
         }
     }
 
