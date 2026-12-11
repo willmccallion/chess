@@ -191,6 +191,7 @@ dependencies = [
  "bullet_lib",
  "chess",
  "clap",
+ "rand 0.8.8",
  "sfbinpack",
 ]
 
