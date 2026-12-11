@@ -2,10 +2,11 @@
 //! piece and threat changes each move records.
 
 use super::arch::PSQT_BUCKETS;
-use super::features::{SfPiece, active_threat_features, psq_index, threat_index};
+use super::features::psq_index;
 use super::net_file::{FeatureTransformer, ThreatWeights};
 use super::network::{PerspectiveSums, SumsView};
-use super::threat_delta::{MAX_THREAT_DELTAS, ThreatDeltas};
+use crate::eval::full_threats::delta::{MAX_THREAT_DELTAS, ThreatDeltas};
+use crate::eval::full_threats::{SfPiece, active_threat_features, threat_index};
 use crate::eval::simd::{update_rows, update_rows_from};
 use crate::eval::{Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView};
 use crate::types::{Bitboard, Color, Piece, StackVec};
