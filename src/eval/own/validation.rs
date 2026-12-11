@@ -59,7 +59,7 @@ fn win_chance(cp: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::network::tests::{StackWeights, net_bytes};
+    use super::super::network::tests::{FirstLayer, StackWeights, net_bytes};
     use super::*;
     use crate::board::Board;
     use crate::game_runner::GameResult;
@@ -69,7 +69,7 @@ mod tests {
 
     /// Evaluates every position as level, so its win chance is exactly one half.
     fn level_net() -> Network {
-        Network::from_bytes(&net_bytes(|_, _| 0, |_| 0, |_| StackWeights::zero())).unwrap()
+        Network::from_bytes(&net_bytes(FirstLayer::ZERO, |_| StackWeights::zero())).unwrap()
     }
 
     fn position(fen: &str, score: i32, result: GameResult) -> TrainingPosition {
