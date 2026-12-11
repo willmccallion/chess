@@ -179,6 +179,8 @@ pub struct ThreadData {
     histories: Histories,
     correction: CorrectionHistory,
     counter_moves: [[[Option<Move>; 64]; 13]; 2],
+    /// Kept between searches, since building the tables costs more than a short search.
+    lmr: LmrTables,
 }
 
 impl ThreadData {
@@ -187,7 +189,15 @@ impl ThreadData {
             histories: Histories::new(),
             correction: CorrectionHistory::new(),
             counter_moves: [[[None; 64]; 13]; 2],
+            lmr: LmrTables::new(&SearchParams::default()),
         })
+    }
+
+    /// Rebuilds the reduction tables if `params` differ from those they were built for.
+    fn use_params(&mut self, params: &SearchParams) {
+        if self.lmr.params != *params {
+            self.lmr = LmrTables::new(params);
+        }
     }
 }
 
@@ -216,6 +226,7 @@ impl SearchThreads {
 
 /// Late-move reductions by depth and move number, built from the search parameters.
 struct LmrTables {
+    params: SearchParams,
     quiet: [[i32; LMR_TABLE_SIZE]; LMR_TABLE_SIZE],
     capture: [[i32; LMR_TABLE_SIZE]; LMR_TABLE_SIZE],
 }
@@ -232,6 +243,7 @@ impl LmrTables {
             ratio(params.lmr_capture_divisor_x100),
         );
         let mut tables = Self {
+            params: *params,
             quiet: [[0; LMR_TABLE_SIZE]; LMR_TABLE_SIZE],
             capture: [[0; LMR_TABLE_SIZE]; LMR_TABLE_SIZE],
         };
@@ -428,7 +440,6 @@ struct Search<'a> {
     /// The root moves `go searchmoves` allows, or `None` for all of them.
     allowed_root_moves: Option<&'a [Move]>,
     params: SearchParams,
-    lmr: LmrTables,
 }
 
 /// True when the fifty-move rule ends the game at `board`: a hundred
@@ -1441,6 +1452,7 @@ impl Search<'_> {
         ];
         let reduction_1024 = 1024
             * self
+                .thread_data
                 .lmr
                 .base_reduction(node.depth, m.moves_searched, c.is_quiet)
             + adjustments_1024
@@ -1968,6 +1980,7 @@ struct SearchJob<'a> {
 impl<'a> Search<'a> {
     fn new(job: SearchJob<'a>, thread_data: &'a mut ThreadData, time: TimeManager) -> Self {
         let params = job.limits.params;
+        thread_data.use_params(&params);
         Self {
             board: job.board.clone(),
             tt: job.tt,
@@ -1981,7 +1994,6 @@ impl<'a> Search<'a> {
             root_move_nodes: Vec::new(),
             allowed_root_moves: job.limits.root_moves.as_ref().map(MoveList::as_slice),
             params,
-            lmr: LmrTables::new(&params),
         }
     }
 }
@@ -2334,6 +2346,29 @@ mod score_report_tests {
                 Score::MateIn(-1),
                 Score::Centipawns(Centipawns::new(300)),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod reduction_table_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_rebuilds_its_reductions_when_the_parameters_change() {
+        let mut data = ThreadData::new();
+        let depth = Depth::new(10);
+        let default_reduction = data.lmr.base_reduction(depth, 20, true);
+        let raised = SearchParams {
+            lmr_quiet_base_x100: SearchParams::default().lmr_quiet_base_x100 + 100,
+            ..SearchParams::default()
+        };
+
+        data.use_params(&raised);
+
+        assert_eq!(
+            data.lmr.base_reduction(depth, 20, true),
+            default_reduction + 1
         );
     }
 }
