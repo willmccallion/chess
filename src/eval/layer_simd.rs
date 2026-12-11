@@ -7,8 +7,8 @@ use std::arch::x86_64::{
     __m256i, _mm_add_epi16, _mm_loadu_si128, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi16,
     _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_dpbusd_avx_epi32, _mm256_loadu_si256,
     _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps, _mm256_mulhi_epi16,
-    _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_setzero_si256, _mm256_slli_epi16, _mm256_storeu_si256,
+    _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_storeu_si256,
 };
 #[cfg(all(
     feature = "stockfish-nnue",
@@ -113,13 +113,24 @@ fn dot_u8_i8_avx2(input: &[u8], weights: &[i8]) -> i32 {
     sum
 }
 
+/// How the pairwise product rounds `clip(a) × clip(b) / 512` to an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairwiseRounding {
+    /// Toward zero, as Stockfish does.
+    Down,
+    /// To the nearest integer, so the activations carry no downward bias.
+    Nearest,
+}
+
 /// Pairwise product of clipped first-layer halves: `out[j] = clip(a[j]) * clip(b[j]) / 512`,
-/// where each half is the piece-square sum plus the optional threat sum (wrapping).
+/// rounded as asked, where each half is the piece-square sum plus the optional threat sum
+/// (wrapping).
 pub fn pairwise_clipped_product(
     first: &[i16],
     second: &[i16],
     threats: Option<(&[i16], &[i16])>,
     clip: i16,
+    rounding: PairwiseRounding,
     out: &mut [u8],
 ) {
     let len = out.len().min(first.len()).min(second.len());
@@ -127,7 +138,9 @@ pub fn pairwise_clipped_product(
     if len.is_multiple_of(32) && threats.is_none_or(|(a, b)| a.len() >= len && b.len() >= len) {
         // SAFETY: AVX2 is enabled at compile time and every slice holds at least `len`
         // elements, a multiple of 32.
-        unsafe { pairwise_clipped_product_avx2(first, second, threats, clip, &mut out[..len]) };
+        unsafe {
+            pairwise_clipped_product_avx2(first, second, threats, clip, rounding, &mut out[..len]);
+        };
         return;
     }
     for j in 0..len {
@@ -136,9 +149,11 @@ pub fn pairwise_clipped_product(
             a = a.wrapping_add(ta[j]);
             b = b.wrapping_add(tb[j]);
         }
-        let a = i32::from(a.clamp(0, clip));
-        let b = i32::from(b.clamp(0, clip));
-        out[j] = ((a * b) / 512) as u8;
+        let product = i32::from(a.clamp(0, clip)) * i32::from(b.clamp(0, clip));
+        out[j] = match rounding {
+            PairwiseRounding::Down => product / 512,
+            PairwiseRounding::Nearest => (product + 256) / 512,
+        } as u8;
     }
 }
 
@@ -146,11 +161,13 @@ pub fn pairwise_clipped_product(
 /// AVX2 must be available; `first`, `second` and both threat slices must hold at least
 /// `out.len()` elements, and `out.len()` must be a multiple of 32.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
 unsafe fn pairwise_clipped_product_avx2(
     first: &[i16],
     second: &[i16],
     threats: Option<(&[i16], &[i16])>,
     clip: i16,
+    rounding: PairwiseRounding,
     out: &mut [u8],
 ) {
     // SAFETY: every load and store covers lanes j..j + 32 with j + 32 <= out.len(), which
@@ -171,11 +188,21 @@ unsafe fn pairwise_clipped_product_avx2(
                 b1 = _mm256_add_epi16(b1, load(tb, j + 16));
             }
             // clip(a) << 7 times min(b, clip), keeping the high half, is clip(a) * clip(b) / 512
-            // whenever b >= 0; for b < 0 it is negative and packus turns it into 0.
-            let a0 = _mm256_slli_epi16(_mm256_max_epi16(_mm256_min_epi16(a0, max), zero), 7);
-            let a1 = _mm256_slli_epi16(_mm256_max_epi16(_mm256_min_epi16(a1, max), zero), 7);
-            let p0 = _mm256_mulhi_epi16(a0, _mm256_min_epi16(b0, max));
-            let p1 = _mm256_mulhi_epi16(a1, _mm256_min_epi16(b1, max));
+            // rounded down whenever b >= 0; clip(a) << 6 through mulhrs rounds it to nearest.
+            // For b < 0 either is at most 0, and packus turns it into 0.
+            let a0 = _mm256_max_epi16(_mm256_min_epi16(a0, max), zero);
+            let a1 = _mm256_max_epi16(_mm256_min_epi16(a1, max), zero);
+            let (b0, b1) = (_mm256_min_epi16(b0, max), _mm256_min_epi16(b1, max));
+            let (p0, p1) = match rounding {
+                PairwiseRounding::Down => (
+                    _mm256_mulhi_epi16(_mm256_slli_epi16(a0, 7), b0),
+                    _mm256_mulhi_epi16(_mm256_slli_epi16(a1, 7), b1),
+                ),
+                PairwiseRounding::Nearest => (
+                    _mm256_mulhrs_epi16(_mm256_slli_epi16(a0, 6), b0),
+                    _mm256_mulhrs_epi16(_mm256_slli_epi16(a1, 6), b1),
+                ),
+            };
             let packed = _mm256_packus_epi16(p0, p1);
             let ordered = _mm256_permute4x64_epi64(packed, 0b11_01_10_00);
             _mm256_storeu_si256(out.as_mut_ptr().add(j).cast(), ordered);
@@ -321,18 +348,25 @@ mod tests {
         let second: Vec<i16> = (0..64).map(|i| (i * 53 % 700) as i16 - 250).collect();
         let ta: Vec<i16> = (0..64).map(|i| (i * 11 % 90) as i16 - 45).collect();
         let tb: Vec<i16> = (0..64).map(|i| (i * 17 % 80) as i16 - 40).collect();
-        for (threats, clip) in [(None, 254i16), (Some((ta.as_slice(), tb.as_slice())), 255)] {
+        let cases = [(None, 254i16), (Some((ta.as_slice(), tb.as_slice())), 255)];
+        for ((threats, clip), rounding) in cases
+            .into_iter()
+            .flat_map(|case| [PairwiseRounding::Down, PairwiseRounding::Nearest].map(|r| (case, r)))
+        {
             let mut fast = [0u8; 64];
-            pairwise_clipped_product(&first, &second, threats, clip, &mut fast);
+            pairwise_clipped_product(&first, &second, threats, clip, rounding, &mut fast);
             for j in 0..64 {
                 let (mut a, mut b) = (first[j], second[j]);
                 if let Some((ta, tb)) = threats {
                     a = a.wrapping_add(ta[j]);
                     b = b.wrapping_add(tb[j]);
                 }
-                let expected =
-                    (i32::from(a.clamp(0, clip)) * i32::from(b.clamp(0, clip)) / 512) as u8;
-                assert_eq!(fast[j], expected, "lane {j}");
+                let product = f64::from(a.clamp(0, clip)) * f64::from(b.clamp(0, clip)) / 512.0;
+                let expected = match rounding {
+                    PairwiseRounding::Down => product.floor(),
+                    PairwiseRounding::Nearest => (product + 0.5).floor(),
+                } as u8;
+                assert_eq!(fast[j], expected, "lane {j}, {rounding:?}");
             }
         }
     }
