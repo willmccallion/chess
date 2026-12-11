@@ -235,9 +235,10 @@ impl LmrTables {
             quiet: [[0; LMR_TABLE_SIZE]; LMR_TABLE_SIZE],
             capture: [[0; LMR_TABLE_SIZE]; LMR_TABLE_SIZE],
         };
+        let ln: [f64; LMR_TABLE_SIZE] = std::array::from_fn(|n| (n as f64).ln());
         for depth in 1..LMR_TABLE_SIZE {
             for moves in 1..LMR_TABLE_SIZE {
-                let product = (depth as f64).ln() * (moves as f64).ln();
+                let product = ln[depth] * ln[moves];
                 tables.quiet[depth][moves] = (quiet_base + product / quiet_divisor) as i32;
                 tables.capture[depth][moves] = (capture_base + product / capture_divisor) as i32;
             }
