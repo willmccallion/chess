@@ -48,7 +48,7 @@ fn fixed_depth_search_reporting(
         &limits,
         &mut SearchThreads::new(threads),
         &control,
-        report,
+        Some(report),
     )
 }
 
@@ -183,7 +183,7 @@ fn a_search_restricted_to_one_root_move_plays_it() {
         &limits,
         &mut SearchThreads::new(1),
         &SearchControl::new(None),
-        &|_| {},
+        None,
     );
 
     assert_eq!(result.best_move.map(format_uci), Some("a2a3".to_string()));
