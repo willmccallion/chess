@@ -5,8 +5,8 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m256i, _mm_add_epi16, _mm_loadu_si128, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi16,
-    _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_dpbusd_avx_epi32, _mm256_loadu_si256,
-    _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps, _mm256_mulhi_epi16,
+    _mm256_add_epi32, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_dpbusd_avx_epi32,
+    _mm256_loadu_si256, _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps, _mm256_mulhi_epi16,
     _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16,
     _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_storeu_si256,
 };
@@ -299,15 +299,28 @@ unsafe fn sparse_affine_16_avx2(input: &[u8], scrambled: &[i8], biases: &[i32; 1
             _mm_storeu_si128(nonzero.as_mut_ptr().add(count).cast(), chunks);
             count += mask.count_ones() as usize;
         }
+        // Two chunks per step into separate sums, so each dpbusd need not wait for the last.
         let mut low = _mm256_loadu_si256(biases.as_ptr().cast());
         let mut high = _mm256_loadu_si256(biases.as_ptr().add(8).cast());
-        for &chunk in &nonzero[..count] {
+        let mut low_odd = _mm256_setzero_si256();
+        let mut high_odd = _mm256_setzero_si256();
+        let accumulate = |chunk: u16, low: &mut __m256i, high: &mut __m256i| {
             let chunk = usize::from(chunk);
             let x = _mm256_set1_epi32(input.as_ptr().add(chunk * 4).cast::<i32>().read_unaligned());
             let w = scrambled.as_ptr().add(chunk * 64);
-            low = dpbusd(low, x, _mm256_loadu_si256(w.cast()));
-            high = dpbusd(high, x, _mm256_loadu_si256(w.add(32).cast()));
+            *low = dpbusd(*low, x, _mm256_loadu_si256(w.cast()));
+            *high = dpbusd(*high, x, _mm256_loadu_si256(w.add(32).cast()));
+        };
+        let (pairs, last) = nonzero[..count].as_chunks::<2>();
+        for &[even, odd] in pairs {
+            accumulate(even, &mut low, &mut high);
+            accumulate(odd, &mut low_odd, &mut high_odd);
         }
+        if let [chunk] = *last {
+            accumulate(chunk, &mut low, &mut high);
+        }
+        low = _mm256_add_epi32(low, low_odd);
+        high = _mm256_add_epi32(high, high_odd);
         let mut out = [0i32; 16];
         _mm256_storeu_si256(out.as_mut_ptr().cast(), low);
         _mm256_storeu_si256(out.as_mut_ptr().add(8).cast(), high);
