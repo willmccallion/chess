@@ -153,19 +153,20 @@ impl OrderingContext<'_> {
     }
 }
 
-/// Index of the highest-scoring entry in `scores[start..]`.
+/// Index of the highest-scoring entry in `scores[start..]`, the first of any tie.
 fn best_index_from(scores: &[i32], start: usize) -> usize {
     let mut best = start;
-    for i in start + 1..scores.len() {
-        if scores[i] > scores[best] {
-            best = i;
-        }
+    let mut best_score = scores[start];
+    for (i, &score) in scores.iter().enumerate().skip(start + 1) {
+        // Selects rather than branches: which move scores best is too random to predict.
+        let is_better = score > best_score;
+        best = if is_better { i } else { best };
+        best_score = if is_better { score } else { best_score };
     }
     best
 }
 
-/// Moves with ordering scores, handed out best first by selection sort; of
-/// equal scores the move generated first goes first.
+/// Moves with ordering scores, handed out best first by selection sort.
 pub struct ScoredMoves {
     moves: MoveList,
     scores: StackVec<i32, MAX_MOVES>,
@@ -485,6 +486,37 @@ mod tests {
 
             assert_eq!(sorted(picked), sorted(captures.as_slice().iter().copied()));
         }
+    }
+
+    fn scored(scores: &[i32]) -> (Vec<Move>, ScoredMoves) {
+        let moves: Vec<Move> = (0..scores.len())
+            .map(|i| Move::quiet(Square::new(8), Square::new(16 + i as u8)))
+            .collect();
+        let mut scored = ScoredMoves::new();
+        scored.fill(
+            |list| moves.iter().for_each(|&m| list.push(m)),
+            |m| scores[m.to.index() - 16],
+        );
+        (moves, scored)
+    }
+
+    #[test]
+    fn scored_moves_come_out_best_first() {
+        let scores = [3, 7, -2, 7, 3, 9, 0];
+        let (_, mut moves) = scored(&scores);
+
+        let picked: Vec<i32> = std::iter::from_fn(|| moves.pick_best())
+            .map(|m| scores[m.to.index() - 16])
+            .collect();
+
+        assert_eq!(picked, [9, 7, 7, 3, 3, 0, -2]);
+    }
+
+    #[test]
+    fn of_equally_scored_moves_the_first_listed_is_picked() {
+        let (moves, mut scored) = scored(&[1, 5, 2, 5]);
+
+        assert_eq!(scored.pick_best(), Some(moves[1]));
     }
 
     #[test]
