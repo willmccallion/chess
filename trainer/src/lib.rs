@@ -2,6 +2,7 @@
 //! The architecture and quantisation come from `chess::eval::own`, so a checkpoint's
 //! `quantised.bin` loads with `--eval own --own-net`.
 
+pub mod binpack;
 mod inputs;
 
 pub use inputs::PiecesAndThreats;
