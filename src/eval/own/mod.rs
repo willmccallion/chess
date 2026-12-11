@@ -224,6 +224,37 @@ mod tests {
     }
 
     #[test]
+    fn a_cloned_state_evaluates_its_position_and_earlier_ones_as_a_fresh_one_does() {
+        let net = random_net();
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut board = Board::from_fen(crate::types::START_FEN).unwrap();
+        let mut state = net.new_state();
+        let mut line = Vec::new();
+        for _ply in 0..40 {
+            net.evaluate(&mut state, board.position_view());
+            let mut moves = MoveList::new();
+            board.generate_legal_moves(&mut moves);
+            let m = moves.get(rng.gen_range(0..moves.len()));
+            state.push_move(board.position_view(), m);
+            line.push((m, board.make_move(m)));
+        }
+
+        let mut clone = state.clone();
+        assert_eq!(
+            net.evaluate(&mut clone, board.position_view()),
+            refreshed_eval(&net, &board)
+        );
+        for (m, undo) in line.into_iter().rev().take(3) {
+            board.unmake_move(m, undo);
+            clone.pop_move();
+            assert_eq!(
+                net.evaluate(&mut clone, board.position_view()),
+                refreshed_eval(&net, &board)
+            );
+        }
+    }
+
+    #[test]
     fn unmade_moves_return_to_the_earlier_evaluation() {
         let net = random_net();
         let mut board =
