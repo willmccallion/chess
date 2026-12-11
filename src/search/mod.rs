@@ -1951,8 +1951,8 @@ fn legal_moves(board: &Board) -> MoveList {
 /// What a search thread does besides searching.
 #[derive(Clone, Copy)]
 enum ThreadRole<'a> {
-    /// Keeps the clock and the node limit, and reports each finished iteration.
-    Main(InfoReporter<'a>),
+    /// Keeps the clock and the node limit, and reports each finished iteration if asked to.
+    Main(Option<InfoReporter<'a>>),
     Helper,
 }
 
@@ -2009,7 +2009,7 @@ fn iterative_deepening(
         completed_score = Some(score);
 
         let best_move = search.root_best.map(|(m, _)| m);
-        if let (ThreadRole::Main(report), Some(m)) = (role, best_move) {
+        if let (ThreadRole::Main(Some(report)), Some(m)) = (role, best_move) {
             report(&iteration_info(&search, depth, m, score));
         }
         let summary = IterationSummary {
@@ -2121,17 +2121,18 @@ pub fn search(
     threads: &mut SearchThreads,
     control: &Arc<SearchControl>,
 ) -> SearchResult {
-    search_reporting(board, tt, limits, threads, control, &print_uci_info)
+    search_reporting(board, tt, limits, threads, control, Some(&print_uci_info))
 }
 
-/// Like [`search`], but hands each completed iteration to `reporter` instead of printing it.
+/// Like [`search`], but hands each completed iteration to `reporter` instead of printing
+/// it, or with no reporter skips gathering what an iteration would report.
 pub fn search_reporting(
     board: &Board,
     tt: &SharedTransTable,
     limits: &SearchLimits,
     threads: &mut SearchThreads,
     control: &Arc<SearchControl>,
-    reporter: InfoReporter,
+    reporter: Option<InfoReporter>,
 ) -> SearchResult {
     tt.tick_age();
 
@@ -2197,7 +2198,7 @@ fn run_main_thread<'scope, 'env>(
     job: SearchJob<'env>,
     thread_data: &'env mut ThreadData,
     control: &Arc<SearchControl>,
-    reporter: InfoReporter<'env>,
+    reporter: Option<InfoReporter<'env>>,
 ) -> ThreadOutcome {
     let main_control = Arc::clone(control);
     let spawned = thread::Builder::new()
