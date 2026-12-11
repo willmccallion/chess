@@ -15,3 +15,5 @@ cuda = ["bullet/cuda"]
 bullet = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55a87031cd51c89bdf1ff030", package = "bullet_lib" }
 chess = { path = "..", default-features = false }
 clap = { version = "4", features = ["derive"] }
+# The version bullet reads binpacks with, so the two agree on the format.
+sfbinpack = "0.6.5"

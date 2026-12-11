@@ -1,9 +1,11 @@
-//! Trains the engine's own network with bullet on shuffled bulletformat data.
+//! Trains the engine's own network with bullet on shuffled bulletformat data or on
+//! Stockfish binpacks.
 
 use bullet::trainer::schedule::{TrainingSchedule, TrainingSteps, lr, wdl};
 use bullet::trainer::settings::LocalSettings;
-use bullet::value::loader::DirectSequentialDataLoader;
+use bullet::value::loader::{DirectSequentialDataLoader, SfBinpackLoader};
 use chess::eval::own::{EVAL_SCALE, WdlShare};
+use chess_trainer::binpack::{self, is_quiet_training_position};
 use clap::Parser;
 
 const BATCH_SIZE: usize = 16_384;
@@ -11,11 +13,39 @@ const BATCH_SIZE: usize = 16_384;
 const BATCHES_PER_SUPERBATCH: usize = 6104;
 /// The cosine schedule ends at this fraction of the starting learning rate.
 const FINAL_LR_FRACTION: f32 = 0.3 * 0.3 * 0.3 * 0.3 * 0.3;
+/// Memory for positions decoded from binpacks ahead of the GPU.
+const BINPACK_BUFFER_MB: usize = 4096;
+
+/// How the training files store positions, told apart by extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataFormat {
+    Bullet,
+    StockfishBinpack,
+}
+
+impl DataFormat {
+    fn of(path: &str) -> Self {
+        if path.ends_with(".binpack") {
+            Self::StockfishBinpack
+        } else {
+            Self::Bullet
+        }
+    }
+
+    /// Score units per unit of the logistic that turns a score into an expected result.
+    const fn score_scale(self) -> f32 {
+        match self {
+            Self::Bullet => EVAL_SCALE as f32,
+            Self::StockfishBinpack => binpack::SCORE_SCALE,
+        }
+    }
+}
 
 #[derive(Parser)]
-#[command(about = "Train the engine's own network on shuffled bulletformat data")]
+#[command(about = "Train the engine's own network on shuffled bulletformat data or binpacks")]
 struct Args {
-    /// Shuffled bulletformat files, made from `chess datagen` output by `bullet-utils`
+    /// Shuffled bulletformat files, made from `chess datagen` output by `bullet-utils`, or
+    /// Stockfish `.binpack` files; all of one kind
     #[arg(required = true)]
     data: Vec<String>,
     /// Name of this network; checkpoints are written as <net-id>-<superbatch>
@@ -40,14 +70,22 @@ struct Args {
     threads: usize,
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let args = Args::parse();
+    let paths: Vec<&str> = args.data.iter().map(String::as_str).collect();
+    let format = DataFormat::of(paths[0]);
+    if let Some(other) = paths.iter().find(|path| DataFormat::of(path) != format) {
+        return Err(format!(
+            "{other} is not {format:?} data like {}; train on one kind at a time",
+            paths[0]
+        ));
+    }
 
     let mut trainer = chess_trainer::network();
 
     let schedule = TrainingSchedule {
         net_id: args.net_id,
-        eval_scale: EVAL_SCALE as f32,
+        eval_scale: format.score_scale(),
         steps: TrainingSteps {
             batch_size: BATCH_SIZE,
             batches_per_superbatch: BATCHES_PER_SUPERBATCH,
@@ -68,8 +106,23 @@ fn main() {
         output_directory: &args.out,
         batch_queue_size: 64,
     };
-    let paths: Vec<&str> = args.data.iter().map(String::as_str).collect();
-    let data = DirectSequentialDataLoader::new(&paths);
-
-    trainer.run(&schedule, &settings, &data);
+    match format {
+        DataFormat::Bullet => {
+            trainer.run(
+                &schedule,
+                &settings,
+                &DirectSequentialDataLoader::new(&paths),
+            );
+        }
+        DataFormat::StockfishBinpack => {
+            let data = SfBinpackLoader::new_concat_multiple(
+                &paths,
+                BINPACK_BUFFER_MB,
+                args.threads,
+                is_quiet_training_position,
+            );
+            trainer.run(&schedule, &settings, &data);
+        }
+    }
+    Ok(())
 }
