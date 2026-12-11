@@ -5,7 +5,8 @@
 //! the position. Each step reports the threats of and against the piece, plus the slider
 //! rays it opens (removal) or closes (placement).
 
-use crate::eval::{Change, PositionView};
+use super::{SfPiece, threat_index};
+use crate::eval::{Change, FeatureChanges, PositionView};
 use crate::magics;
 use crate::types::{Bitboard, Color, Move, Piece, PieceKind, StackVec, castling_rook_squares};
 
@@ -264,6 +265,29 @@ fn cancel_opposites(deltas: &mut ThreatDeltas) {
         }
     }
     deltas.list.truncate(len);
+}
+
+/// The input features `deltas` add and remove, seen from `perspective`, whose king is on
+/// `king_sq`.
+pub(crate) fn threat_feature_changes(
+    deltas: &ThreatDeltas,
+    perspective: Color,
+    king_sq: usize,
+    changes: &mut FeatureChanges<MAX_THREAT_DELTAS>,
+) {
+    changes.clear();
+    for delta in deltas.list.as_slice() {
+        let (Some(attacker), Some(attacked)) =
+            (SfPiece::new(delta.attacker), SfPiece::new(delta.attacked))
+        else {
+            continue;
+        };
+        let from = usize::from(delta.from);
+        let to = usize::from(delta.to);
+        if let Some(feature) = threat_index(perspective, attacker, from, to, attacked, king_sq) {
+            changes.push(feature, delta.action);
+        }
+    }
 }
 
 #[cfg(test)]

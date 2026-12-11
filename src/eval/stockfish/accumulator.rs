@@ -5,8 +5,8 @@ use super::arch::PSQT_BUCKETS;
 use super::features::psq_index;
 use super::net_file::{FeatureTransformer, ThreatWeights};
 use super::network::{PerspectiveSums, SumsView};
-use crate::eval::full_threats::delta::{MAX_THREAT_DELTAS, ThreatDeltas};
-use crate::eval::full_threats::{SfPiece, active_threat_features, threat_index};
+use crate::eval::full_threats::delta::{ThreatDeltas, threat_feature_changes};
+use crate::eval::full_threats::{SfPiece, active_threat_features};
 use crate::eval::simd::{update_rows, update_rows_from};
 use crate::eval::{Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView};
 use crate::types::{Bitboard, Color, Piece, StackVec};
@@ -468,7 +468,7 @@ impl AccumulatorStack {
         for index in base + 1..=self.top {
             let (before, after) = self.plies.split_at_mut(index);
             let (previous, ply) = (&before[index - 1], &mut after[0]);
-            threat_changes(&ply.threats, perspective, king_sq, &mut changes);
+            threat_feature_changes(&ply.threats, perspective, king_sq, &mut changes);
             ply.big_threats[p].threats_from(
                 &previous.big_threats[p],
                 weights,
@@ -493,27 +493,6 @@ fn psq_changes(
                 psq_index(perspective, update.sq, piece, king_sq),
                 update.action,
             );
-        }
-    }
-}
-
-fn threat_changes(
-    deltas: &ThreatDeltas,
-    perspective: Color,
-    king_sq: usize,
-    changes: &mut FeatureChanges<MAX_THREAT_DELTAS>,
-) {
-    changes.clear();
-    for delta in deltas.list.as_slice() {
-        let (Some(attacker), Some(attacked)) =
-            (SfPiece::new(delta.attacker), SfPiece::new(delta.attacked))
-        else {
-            continue;
-        };
-        let from = usize::from(delta.from);
-        let to = usize::from(delta.to);
-        if let Some(feature) = threat_index(perspective, attacker, from, to, attacked, king_sq) {
-            changes.push(feature, delta.action);
         }
     }
 }
