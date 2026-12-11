@@ -6,10 +6,11 @@ use super::arch::{
     FC0_HIDDEN, FC0_OUTPUTS, FC1_INPUTS, FC1_INPUTS_PADDED, FC1_OUTPUTS, OUTPUT_SCALE,
     PSQT_BUCKETS, WEIGHT_SCALE_BITS,
 };
-use super::features::{active_psq_features, active_threat_features};
+use super::features::active_psq_features;
 use super::net_file::{FeatureTransformer, LayerStack, Network, ThreatWeights};
 use crate::board::Board;
 use crate::eval::PositionView;
+use crate::eval::full_threats::active_threat_features;
 use crate::eval::layer_simd::{
     PairwiseRounding, dot_u8_i8, pairwise_clipped_product, sparse_affine_16,
 };

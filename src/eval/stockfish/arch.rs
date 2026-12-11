@@ -2,7 +2,6 @@
 
 /// `HalfKAv2_hm`: 32 king buckets x 11 piece kinds x 64 squares.
 pub const PSQ_DIMENSIONS: usize = 22_528;
-pub const THREAT_DIMENSIONS: usize = 79_856;
 pub const PSQT_BUCKETS: usize = 8;
 pub const LAYER_STACKS: usize = 8;
 

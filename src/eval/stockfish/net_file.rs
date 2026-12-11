@@ -2,8 +2,8 @@
 
 use super::arch::{
     FC0_OUTPUTS, FC1_INPUTS_PADDED, FC1_OUTPUTS, LAYER_STACKS, PSQ_DIMENSIONS, PSQT_BUCKETS,
-    THREAT_DIMENSIONS,
 };
+use crate::eval::full_threats::THREAT_DIMENSIONS;
 use crate::eval::layer_simd::scramble_for_sparse;
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::fmt;
