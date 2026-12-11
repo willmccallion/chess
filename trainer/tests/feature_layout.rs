@@ -3,9 +3,14 @@
 use bullet::game::formats::bulletformat::ChessBoard;
 use bullet::game::inputs::SparseInputType;
 use chess::board::Board;
-use chess::eval::own::{PIECE_SQUARE_INPUTS, THREAT_OFFSET, active_features, active_threats};
+use chess::eval::full_threats::active_threat_features;
+use chess::eval::own::{PIECE_SQUARE_INPUTS, active_features};
 use chess::types::MoveList;
-use chess_trainer::{FACTORISER_OFFSET, PiecesAndThreats};
+use chess_trainer::{FACTORISER_OFFSET, PiecesAndThreats, THREAT_OFFSET};
+
+const fn is_factoriser(feature: usize) -> bool {
+    FACTORISER_OFFSET <= feature && feature < THREAT_OFFSET
+}
 
 /// Bullet's (side to move, other side) features for `board`, read the way training reads
 /// them, factoriser inputs included.
@@ -27,18 +32,21 @@ fn bullet_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
     let engine_only = |features: Vec<usize>| {
         features
             .into_iter()
-            .filter(|&feature| feature < FACTORISER_OFFSET)
+            .filter(|&feature| !is_factoriser(feature))
             .collect()
     };
     let (stm, ntm) = training_features(board);
     (engine_only(stm), engine_only(ntm))
 }
 
+/// The engine's features for `board`, its threats numbered as training numbers them.
 fn engine_features(board: &Board) -> (Vec<usize>, Vec<usize>) {
     let sorted = |perspective| {
         let position = board.position_view();
+        let mut threats = Vec::new();
+        active_threat_features(position, perspective, &mut threats);
         let mut features: Vec<usize> = active_features(position, perspective)
-            .chain(active_threats(position, perspective).as_slice().to_vec())
+            .chain(threats.iter().map(|threat| THREAT_OFFSET + threat))
             .collect();
         features.sort_unstable();
         features
@@ -85,15 +93,17 @@ fn every_piece_input_has_a_factoriser_input_for_its_square_in_any_bucket() {
 
     let (stm, _) = training_features(&board);
 
-    let (factorisers, engine): (Vec<usize>, Vec<usize>) = stm
-        .into_iter()
-        .partition(|&feature| feature >= FACTORISER_OFFSET);
-    let mut expected: Vec<usize> = engine
+    let factorisers: Vec<usize> = stm.iter().copied().filter(|&f| is_factoriser(f)).collect();
+    let pieces: Vec<usize> = stm
         .iter()
-        .filter(|&&feature| feature < THREAT_OFFSET)
+        .copied()
+        .filter(|&feature| feature < FACTORISER_OFFSET)
+        .collect();
+    let mut expected: Vec<usize> = pieces
+        .iter()
         .map(|feature| FACTORISER_OFFSET + feature % PIECE_SQUARE_INPUTS)
         .collect();
     expected.sort_unstable();
-    assert!(engine.iter().any(|&feature| feature >= PIECE_SQUARE_INPUTS));
+    assert!(pieces.iter().any(|&feature| feature >= PIECE_SQUARE_INPUTS));
     assert_eq!(factorisers, expected);
 }

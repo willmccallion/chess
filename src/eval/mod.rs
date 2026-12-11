@@ -74,7 +74,6 @@ pub(crate) struct FeatureChanges<const N: usize> {
 }
 
 impl<const N: usize> FeatureChanges<N> {
-    #[cfg(feature = "stockfish-nnue")]
     pub(crate) const fn clear(&mut self) {
         self.adds.clear();
         self.subs.clear();

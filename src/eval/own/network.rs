@@ -1,11 +1,11 @@
 //! The network's weights, read from the `quantised.bin` a bullet checkpoint saves, and the
-//! layers after its accumulators: each side's accumulator, clipped, is halved and the
-//! halves multiplied into 8-bit activations, which a stack of small layers chosen by piece
-//! count turns into the evaluation.
+//! layers after its accumulators: each side's piece and threat accumulators, summed and
+//! clipped, are halved and the halves multiplied into 8-bit activations, which a stack of
+//! small layers chosen by piece count turns into the evaluation.
 
-use super::threats::THREAT_INPUTS;
+use crate::eval::full_threats::THREAT_DIMENSIONS;
 use crate::eval::layer_simd::{
-    PairwiseRounding, pairwise_with_rows, scramble_for_sparse, sparse_affine_16,
+    PairwiseRounding, pairwise_clipped_product, scramble_for_sparse, sparse_affine_16,
 };
 use crate::types::Centipawns;
 use std::fmt;
@@ -29,8 +29,10 @@ pub const KING_BUCKET_LAYOUT: [usize; 32] = [
     3, 3, 3, 3,
 ];
 pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
-/// Every king bucket's piece inputs, then the threat inputs.
-pub const INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS + THREAT_INPUTS;
+/// Every king bucket's piece inputs.
+pub const PIECE_INPUTS: usize = PIECE_SQUARE_INPUTS * KING_BUCKETS;
+/// One input per attacker-target pair, shared by every king bucket.
+pub const THREAT_INPUTS: usize = THREAT_DIMENSIONS;
 /// Width of each perspective's accumulator.
 pub const HIDDEN: usize = 1024;
 /// Activations per perspective: one product for each pair of accumulator halves.
@@ -60,17 +62,28 @@ const L1_DEQUANTISE: f32 = PAIRWISE_SHIFT / (QA_I32 * QA_I32 * Q_L1 as i32) as f
 /// The trainer clips each bucket's input weights and the factoriser it folds into them to
 /// ±0.95 apiece, so a merged weight is within ±1.9, which quantises within ±485.
 const MAX_FEATURE_WEIGHT: i32 = 485;
+/// The trainer clips threat weights to ±127 / 255, so they quantise within an i8's range
+/// without its lone -128.
+const MAX_THREAT_WEIGHT: i8 = 127;
 /// Bullet clips other weights to ±1.98, so they quantise within ±2 × their factor.
 const MAX_BIAS_WEIGHT: i32 = 2 * QA_I32;
-/// Most pieces on a board, each with its piece input and at most one threat input.
-const MAX_ACTIVE_FEATURES: i32 = 2 * 32;
+/// Most pieces on a board, each with its piece input.
+const MAX_ACTIVE_FEATURES: i32 = 32;
+/// Most threat inputs a game's position can have: no piece attacks more than 8 others, as
+/// a slider stops at the first piece on each of its rays.
+pub const MAX_ACTIVE_THREATS: usize = 8 * 32;
 /// Keeps evaluations clear of the search's mate scores, which start near 22 000 cp.
 const MAX_EVAL_CP: i32 = 20_000;
 
 // The bias, every active feature and one feature added before its removal.
 const _: () = assert!(
     MAX_BIAS_WEIGHT + (MAX_ACTIVE_FEATURES + 2) * MAX_FEATURE_WEIGHT <= i16::MAX as i32,
-    "the accumulator can overflow i16"
+    "the piece accumulator can overflow i16"
+);
+// Every active threat and one added before its removal; threats carry no bias.
+const _: () = assert!(
+    (MAX_ACTIVE_THREATS as i32 + 1) * MAX_THREAT_WEIGHT as i32 <= i16::MAX as i32,
+    "the threat accumulator can overflow i16"
 );
 const _: () = assert!(L1 == 16, "the sparse kernel computes exactly 16 outputs");
 const _: () = assert!(
@@ -78,7 +91,8 @@ const _: () = assert!(
     "the pairwise kernel works in blocks of 32 activations"
 );
 
-const FILE_BYTES: usize = (INPUTS * HIDDEN * 2
+const FILE_BYTES: usize = (PIECE_INPUTS * HIDDEN * 2
+    + THREAT_INPUTS * HIDDEN
     + HIDDEN * 2
     + OUTPUT_BUCKETS * L1 * L1_INPUTS
     + 4 * OUTPUT_BUCKETS * (L1 + L2 * L1 + L2 + L2 + 1))
@@ -127,12 +141,12 @@ impl OutputBucket {
     }
 }
 
-/// One side's input to the output layer: its accumulator and the threat features to add
-/// to it.
+/// One side's input to the output layer: the sums of its piece inputs and of its threat
+/// inputs.
 #[derive(Clone, Copy)]
 pub struct Perspective<'a> {
-    pub accumulator: &'a Column,
-    pub threats: &'a [usize],
+    pub pieces: &'a Column,
+    pub threats: &'a Column,
 }
 
 /// One piece-count band's layers after the accumulators.
@@ -194,9 +208,11 @@ fn dot(a: &[f32; L2], b: &[f32; L2]) -> f32 {
 struct Activations([u8; L1_INPUTS]);
 
 pub struct Network {
-    /// What each input feature adds to an accumulator: `HIDDEN` values per feature, in
-    /// feature order.
+    /// What each piece input adds to an accumulator: `HIDDEN` values per input, in input
+    /// order.
     feature_weights: Box<[i16]>,
+    /// What each threat input adds to a threat accumulator, laid out likewise.
+    threat_weights: Box<[i8]>,
     pub(super) feature_bias: Column,
     layer_stacks: Box<[LayerStack]>,
 }
@@ -209,7 +225,7 @@ pub enum NetLoadError {
         expected: usize,
         found: usize,
     },
-    /// A weight is larger than bullet's clipping allows, so sums could overflow.
+    /// A weight is larger than the trainer's clipping allows, so sums could overflow.
     WeightOutOfRange {
         layer: &'static str,
         value: i16,
@@ -226,8 +242,9 @@ impl fmt::Display for NetLoadError {
             Self::Io(e) => write!(f, "{e}"),
             Self::WrongSize { expected, found } => write!(
                 f,
-                "expected a {expected}-byte quantised ({INPUTS} -> {HIDDEN})x2 -> {L1} -> {L2} -> 1 \
-                 network with {OUTPUT_BUCKETS} buckets, found {found} bytes"
+                "expected a {expected}-byte quantised ({PIECE_INPUTS} + {THREAT_INPUTS} -> \
+                 {HIDDEN})x2 -> {L1} -> {L2} -> 1 network with {OUTPUT_BUCKETS} buckets, found \
+                 {found} bytes"
             ),
             Self::WeightOutOfRange { layer, value } => write!(
                 f,
@@ -264,6 +281,17 @@ impl Reader<'_> {
         i8::from_le_bytes(self.take())
     }
 
+    fn i8_within(&mut self, layer: &'static str, bound: i8) -> Result<i8, NetLoadError> {
+        let value = self.i8();
+        if value.unsigned_abs() > bound.unsigned_abs() {
+            return Err(NetLoadError::WeightOutOfRange {
+                layer,
+                value: value.into(),
+            });
+        }
+        Ok(value)
+    }
+
     const fn f32(&mut self, layer: &'static str) -> Result<f32, NetLoadError> {
         let value = f32::from_le_bytes(self.take());
         if !value.is_finite() {
@@ -297,8 +325,11 @@ impl Network {
             });
         }
         let mut reader = Reader { bytes };
-        let feature_weights = (0..INPUTS * HIDDEN)
+        let feature_weights = (0..PIECE_INPUTS * HIDDEN)
             .map(|_| reader.i16_within("feature", MAX_FEATURE_WEIGHT))
+            .collect::<Result<_, _>>()?;
+        let threat_weights = (0..THREAT_INPUTS * HIDDEN)
+            .map(|_| reader.i8_within("threat", MAX_THREAT_WEIGHT))
             .collect::<Result<_, _>>()?;
         let mut feature_bias = Column::ZERO;
         for value in &mut feature_bias.0 {
@@ -340,6 +371,7 @@ impl Network {
             .collect();
         Ok(Self {
             feature_weights,
+            threat_weights,
             feature_bias,
             layer_stacks,
         })
@@ -349,24 +381,29 @@ impl Network {
         &self.feature_weights
     }
 
+    pub(super) fn threat_weights(&self) -> &[i8] {
+        &self.threat_weights
+    }
+
     /// Centipawns for the side to move, from its perspective and the other side's.
     pub fn output(&self, us: Perspective, them: Perspective, bucket: OutputBucket) -> Centipawns {
         let mut activations = Activations([0; L1_INPUTS]);
         let (ours, theirs) = activations.0.split_at_mut(PAIRS);
-        self.activate(us, ours);
-        self.activate(them, theirs);
+        Self::activate(us, ours);
+        Self::activate(them, theirs);
         let output = self.layer_stacks[bucket.index()].forward(&activations.0);
         let cp = (output * EVAL_SCALE as f32).round() as i32;
         Centipawns::new(cp.clamp(-MAX_EVAL_CP, MAX_EVAL_CP))
     }
 
-    /// One perspective's 8-bit activations: its accumulator with its threat inputs added,
-    /// clipped, and each of the first half's values multiplied by its twin in the second.
-    fn activate(&self, side: Perspective, out: &mut [u8]) {
-        pairwise_with_rows(
-            &side.accumulator.0,
-            self.feature_weights(),
-            side.threats,
+    /// One perspective's 8-bit activations: its piece and threat sums added, clipped, and
+    /// each of the first half's values multiplied by its twin in the second.
+    fn activate(side: Perspective, out: &mut [u8]) {
+        let (pieces, threats) = (&side.pieces.0, &side.threats.0);
+        pairwise_clipped_product(
+            &pieces[..PAIRS],
+            &pieces[PAIRS..],
+            Some((&threats[..PAIRS], &threats[PAIRS..])),
             QA,
             PairwiseRounding::Nearest,
             out,
@@ -403,18 +440,34 @@ pub(super) mod tests {
         }
     }
 
+    /// Weights of the inputs and the accumulator bias, each a function of the input and the
+    /// accumulator lane it feeds.
+    #[derive(Clone, Copy)]
+    pub struct FirstLayer {
+        pub feature: fn(usize, usize) -> i16,
+        pub threat: fn(usize, usize) -> i8,
+        pub bias: fn(usize) -> i16,
+    }
+
+    impl FirstLayer {
+        pub const ZERO: Self = Self {
+            feature: |_, _| 0,
+            threat: |_, _| 0,
+            bias: |_| 0,
+        };
+    }
+
     /// A file in bullet's layout from the given values, padded as bullet pads it.
-    pub fn net_bytes(
-        feature: impl Fn(usize, usize) -> i16,
-        bias: impl Fn(usize) -> i16,
-        stack: impl Fn(usize) -> StackWeights,
-    ) -> Vec<u8> {
+    pub fn net_bytes(first: FirstLayer, stack: impl Fn(usize) -> StackWeights) -> Vec<u8> {
         let stacks: Vec<StackWeights> = (0..OUTPUT_BUCKETS).map(stack).collect();
         let mut bytes = Vec::with_capacity(FILE_BYTES);
-        for input in 0..INPUTS {
-            bytes.extend((0..HIDDEN).flat_map(|h| feature(input, h).to_le_bytes()));
+        for input in 0..PIECE_INPUTS {
+            bytes.extend((0..HIDDEN).flat_map(|h| (first.feature)(input, h).to_le_bytes()));
         }
-        bytes.extend((0..HIDDEN).flat_map(|h| bias(h).to_le_bytes()));
+        for input in 0..THREAT_INPUTS {
+            bytes.extend((0..HIDDEN).flat_map(|h| (first.threat)(input, h).to_le_bytes()));
+        }
+        bytes.extend((0..HIDDEN).flat_map(|h| (first.bias)(h).to_le_bytes()));
         let floats = |bytes: &mut Vec<u8>, values: &[f32]| {
             bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         };
@@ -494,7 +547,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_file_of_the_wrong_size_is_rejected() {
-        let mut bytes = net_bytes(|_, _| 0, |_| 0, |_| StackWeights::zero());
+        let mut bytes = net_bytes(FirstLayer::ZERO, |_| StackWeights::zero());
         bytes.truncate(FILE_BYTES - 64);
 
         let result = Network::from_bytes(&bytes);
@@ -505,8 +558,10 @@ pub(super) mod tests {
     #[test]
     fn feature_weights_beyond_the_clipping_range_are_rejected() {
         let bytes = net_bytes(
-            |input, _| if input == 5 { 600 } else { 0 },
-            |_| 0,
+            FirstLayer {
+                feature: |input, _| if input == 5 { 600 } else { 0 },
+                ..FirstLayer::ZERO
+            },
             |_| StackWeights::zero(),
         );
 
@@ -519,20 +574,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_threat_weight_of_minus_128_is_rejected() {
+        let bytes = net_bytes(
+            FirstLayer {
+                threat: |input, h| if (input, h) == (9, 3) { -128 } else { 127 },
+                ..FirstLayer::ZERO
+            },
+            |_| StackWeights::zero(),
+        );
+
+        let result = Network::from_bytes(&bytes);
+
+        assert!(matches!(
+            result,
+            Err(NetLoadError::WeightOutOfRange { value: -128, .. })
+        ));
+    }
+
+    #[test]
     fn a_float_weight_that_is_not_a_number_is_rejected() {
         let mut broken = StackWeights::zero();
         broken.l2[3][4] = f32::NAN;
-        let bytes = net_bytes(
-            |_, _| 0,
-            |_| 0,
-            |b| {
-                if b == 2 {
-                    broken.clone()
-                } else {
-                    StackWeights::zero()
-                }
-            },
-        );
+        let bytes = net_bytes(FirstLayer::ZERO, |b| {
+            if b == 2 {
+                broken.clone()
+            } else {
+                StackWeights::zero()
+            }
+        });
 
         let result = Network::from_bytes(&bytes);
 
@@ -542,7 +611,7 @@ pub(super) mod tests {
     #[test]
     fn the_output_matches_the_trainers_float_inference() {
         let stacks: Vec<StackWeights> = (0..OUTPUT_BUCKETS).map(varied_stack).collect();
-        let net = Network::from_bytes(&net_bytes(|_, _| 0, |_| 0, |b| stacks[b].clone())).unwrap();
+        let net = Network::from_bytes(&net_bytes(FirstLayer::ZERO, |b| stacks[b].clone())).unwrap();
         let us = Column(std::array::from_fn(|i| ((i * 97) % 400) as i16 - 60));
         let them = Column(std::array::from_fn(|i| ((i * 53) % 330) as i16 - 40));
 
@@ -563,16 +632,39 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn each_bucket_uses_its_own_layers() {
-        let net = Network::from_bytes(&net_bytes(
-            |_, _| 0,
-            |_| 0,
-            |b| {
-                let mut stack = StackWeights::zero();
-                stack.l3_bias = b as f32;
-                stack
+    fn threat_sums_are_added_to_piece_sums_before_clipping() {
+        let stacks: Vec<StackWeights> = (0..OUTPUT_BUCKETS).map(varied_stack).collect();
+        let net = Network::from_bytes(&net_bytes(FirstLayer::ZERO, |b| stacks[b].clone())).unwrap();
+        let pieces = Column(std::array::from_fn(|i| ((i * 97) % 400) as i16 - 60));
+        let threats = Column(std::array::from_fn(|i| ((i * 31) % 300) as i16 - 150));
+        let summed = Column(std::array::from_fn(|i| pieces.0[i] + threats.0[i]));
+        let them = Column(std::array::from_fn(|i| ((i * 53) % 330) as i16 - 40));
+        let bucket = OutputBucket(3);
+
+        let split = net.output(
+            Perspective {
+                pieces: &pieces,
+                threats: &threats,
             },
-        ))
+            without_threats(&them),
+            bucket,
+        );
+
+        let whole = net.output(without_threats(&summed), without_threats(&them), bucket);
+        assert_eq!(split, whole);
+        assert_ne!(
+            split,
+            net.output(without_threats(&pieces), without_threats(&them), bucket)
+        );
+    }
+
+    #[test]
+    fn each_bucket_uses_its_own_layers() {
+        let net = Network::from_bytes(&net_bytes(FirstLayer::ZERO, |b| {
+            let mut stack = StackWeights::zero();
+            stack.l3_bias = b as f32;
+            stack
+        }))
         .unwrap();
 
         let outputs: Vec<i32> = (0..OUTPUT_BUCKETS)
@@ -590,10 +682,10 @@ pub(super) mod tests {
         assert_eq!(outputs, expected);
     }
 
-    pub fn without_threats(accumulator: &Column) -> Perspective<'_> {
+    pub const fn without_threats(pieces: &Column) -> Perspective<'_> {
         Perspective {
-            accumulator,
-            threats: &[],
+            pieces,
+            threats: &Column::ZERO,
         }
     }
 

@@ -2,7 +2,6 @@
 //! turns accumulators into 8-bit activations, and 8-bit dense and sparse affine layers. The
 //! accumulator kernels are in `crate::eval::simd`.
 
-use crate::eval::simd::{WeightRows, update_rows};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m256i, _mm_add_epi16, _mm_loadu_si128, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi16,
@@ -155,34 +154,6 @@ pub fn pairwise_clipped_product(
     }
 }
 
-/// Pairwise product of the clipped halves of `acc` plus rows `adds` of `rows`: the
-/// accumulator's first half times its second, with extra features added on the way, so the
-/// sum is never stored. `out` holds one activation per pair, `N / 2`.
-pub fn pairwise_with_rows<const N: usize, W: WeightRows<N> + ?Sized>(
-    acc: &[i16; N],
-    rows: &W,
-    adds: &[usize],
-    clip: i16,
-    rounding: PairwiseRounding,
-    out: &mut [u8],
-) {
-    let half = N / 2;
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    if half.is_multiple_of(32)
-        && out.len() == half
-        && adds.iter().all(|&row| row < rows.row_count())
-    {
-        // SAFETY: AVX2 is enabled at compile time, every row is in range, and both halves
-        // and `out` split into whole blocks of 32 lanes.
-        unsafe { pairwise_with_rows_avx2(acc, rows, adds, clip, rounding, out) };
-        return;
-    }
-    let mut summed = *acc;
-    update_rows(&mut summed, rows, adds, &[]);
-    let (first, second) = summed.split_at(half);
-    pairwise_clipped_product(first, second, None, clip, rounding, out);
-}
-
 fn pairwise_scalar(a: i16, b: i16, clip: i16, rounding: PairwiseRounding) -> u8 {
     let product = i32::from(a.clamp(0, clip)) * i32::from(b.clamp(0, clip));
     let rounded = match rounding {
@@ -217,39 +188,6 @@ unsafe fn pairwise_clipped_product_avx2(
                 b = [0, 16].map(|k| _mm256_add_epi16(b[k / 16], load(tb, j + k)));
             }
             let products = pairwise_block(a, b, clip, rounding);
-            _mm256_storeu_si256(out.as_mut_ptr().add(j).cast(), products);
-        }
-    }
-}
-
-/// # Safety
-/// AVX2 must be available, every row must be < `rows.row_count()`, `N / 2` must be a
-/// multiple of 32 and `out.len()` must be `N / 2`.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-unsafe fn pairwise_with_rows_avx2<const N: usize, W: WeightRows<N> + ?Sized>(
-    acc: &[i16; N],
-    rows: &W,
-    adds: &[usize],
-    clip: i16,
-    rounding: PairwiseRounding,
-    out: &mut [u8],
-) {
-    let half = N / 2;
-    // SAFETY: lanes j..j + 32 and half + j..half + j + 32 lie inside `acc` and every row
-    // because j + 32 <= half; the store covers j..j + 32 inside `out`; the caller
-    // guarantees AVX2 and in-range rows.
-    unsafe {
-        let lanes = |base: usize| {
-            let mut regs =
-                [base, base + 16].map(|lane| _mm256_loadu_si256(acc.as_ptr().add(lane).cast()));
-            for &row in adds {
-                regs = [0, 1].map(|k| _mm256_add_epi16(regs[k], rows.load(row, base + 16 * k)));
-            }
-            regs
-        };
-        for j in (0..half).step_by(32) {
-            let products = pairwise_block(lanes(j), lanes(half + j), clip, rounding);
             _mm256_storeu_si256(out.as_mut_ptr().add(j).cast(), products);
         }
     }
@@ -465,25 +403,6 @@ mod tests {
                 } as u8;
                 assert_eq!(fast[j], expected, "lane {j}, {rounding:?}");
             }
-        }
-    }
-
-    #[test]
-    fn pairwise_with_rows_matches_summing_the_rows_first() {
-        const N: usize = 128;
-        let acc: [i16; N] = std::array::from_fn(|i| (i * 37 % 600) as i16 - 200);
-        let rows: Vec<i16> = (0..N * 5).map(|i| (i * 29 % 160) as i16 - 80).collect();
-        let adds = [4usize, 0, 2];
-        for rounding in [PairwiseRounding::Down, PairwiseRounding::Nearest] {
-            let mut fused = [0u8; N / 2];
-            pairwise_with_rows(&acc, rows.as_slice(), &adds, 255, rounding, &mut fused);
-
-            let mut summed = acc;
-            update_rows(&mut summed, rows.as_slice(), &adds, &[]);
-            let expected: Vec<u8> = (0..N / 2)
-                .map(|j| pairwise_scalar(summed[j], summed[j + N / 2], 255, rounding))
-                .collect();
-            assert_eq!(fused.as_slice(), expected.as_slice(), "{rounding:?}");
         }
     }
 

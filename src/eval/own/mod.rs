@@ -1,22 +1,23 @@
-//! Our own network, trained with bullet on the engine's self-play games: a
-//! `(768 → 256)×2 → 1` perspective network with `SCReLU` and one output layer per band of
-//! piece counts, loaded from a file at runtime.
+//! Our own network, trained with bullet and loaded from a file at runtime.
+//!
+//! King-bucketed piece inputs and attacker-target threat inputs are summed into two
+//! accumulators per perspective, multiplied pairwise and fed through a stack of small layers
+//! chosen by piece count.
 
 mod accumulator;
 mod network;
-mod threats;
 mod validation;
 
 pub use accumulator::{AccumulatorStack, active_features};
 pub use network::{
-    EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, L1, L1_INPUTS, L2, NetLoadError,
-    Network, OUTPUT_BUCKETS, OutputBucket, PAIRS, PIECE_SQUARE_INPUTS, Perspective, Q_L1, QA,
+    EVAL_SCALE, HIDDEN, KING_BUCKET_LAYOUT, KING_BUCKETS, L1, L1_INPUTS, L2, MAX_ACTIVE_THREATS,
+    NetLoadError, Network, OUTPUT_BUCKETS, OutputBucket, PAIRS, PIECE_INPUTS, PIECE_SQUARE_INPUTS,
+    Perspective, Q_L1, QA, THREAT_INPUTS,
 };
-pub use threats::{Army, MAX_THREATS, THREAT_INPUTS, THREAT_OFFSET, active_threats, hanging};
 pub use validation::{WdlShare, position_loss};
 
 use super::{Evaluator, IncrementalState, NetCache, PositionView};
-use crate::types::{Centipawns, Move};
+use crate::types::{Centipawns, Color, Move};
 use std::path::{Path, PathBuf};
 
 /// Network path baked in at build time from `CHESS_NNUE_OWN`, if it was set.
@@ -59,22 +60,12 @@ impl Evaluator for Network {
 
     fn evaluate(&self, state: &mut AccumulatorStack, position: PositionView) -> Centipawns {
         let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
-        let hanging = threats::hanging_pieces(position);
-        let (us, them) = (position.turn, position.turn.other());
-        let our_threats = threats::threats_seen_by(position, us, &hanging);
-        let their_threats = threats::threats_seen_by(position, them, &hanging);
-        let accumulators = state.current(self, position);
-        self.output(
-            Perspective {
-                accumulator: &accumulators[us as usize],
-                threats: our_threats.as_slice(),
-            },
-            Perspective {
-                accumulator: &accumulators[them as usize],
-                threats: their_threats.as_slice(),
-            },
-            bucket,
-        )
+        let sums = state.current(self, position);
+        let side = |color: Color| Perspective {
+            pieces: &sums.pieces[color as usize],
+            threats: &sums.threats[color as usize],
+        };
+        self.output(side(position.turn), side(position.turn.other()), bucket)
     }
 }
 
@@ -97,17 +88,30 @@ impl IncrementalState for AccumulatorStack {
 #[cfg(test)]
 mod tests {
     use super::accumulator::{KingView, feature_index};
-    use super::network::tests::{net_bytes, varied_stack, without_threats};
+    use super::network::Column;
+    use super::network::tests::{FirstLayer, net_bytes, varied_stack};
     use super::*;
     use crate::board::Board;
-    use crate::types::{Color, MoveList, PieceKind};
+    use crate::eval::full_threats::active_threat_features;
+    use crate::types::{MoveList, PieceKind};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
+    /// A small pseudo-random weight for input `a` and accumulator lane `b`.
+    const fn weight(a: usize, b: usize) -> i16 {
+        ((a * 7919 + b * 104_729) % 61) as i16 - 30
+    }
+
     /// A network with small pseudo-random weights, so every feature matters.
     fn random_net() -> Network {
-        let weight = |a: usize, b: usize| ((a * 7919 + b * 104_729) % 61) as i16 - 30;
-        let bytes = net_bytes(weight, |h| weight(h, 3) + 60, varied_stack);
+        let bytes = net_bytes(
+            FirstLayer {
+                feature: weight,
+                threat: |a, b| (weight(a, b + 1) / 2) as i8,
+                bias: |h| weight(h, 3) + 60,
+            },
+            varied_stack,
+        );
         Network::from_bytes(&bytes).unwrap()
     }
 
@@ -304,37 +308,56 @@ mod tests {
         }
     }
 
+    /// `start` plus every row of `weights` that `features` name, wrapping as the engine's
+    /// sums do.
+    fn wrapping_sum<W: Copy + Into<i16>>(
+        start: &Column,
+        weights: &[W],
+        features: &[usize],
+    ) -> Column {
+        let mut column = *start;
+        for &feature in features {
+            let row = &weights[feature * HIDDEN..(feature + 1) * HIDDEN];
+            for (value, &weight) in column.0.iter_mut().zip(row) {
+                *value = value.wrapping_add(weight.into());
+            }
+        }
+        column
+    }
+
     #[test]
     fn a_position_with_more_pieces_than_a_game_allows_still_evaluates() {
         let net = random_net();
         let crowded =
             Board::from_fen("k7/pppppppp/RRRRRRRR/RRRRRRRR/RRRRRRRR/RRRRRRRR/8/7K w - - 0 1")
                 .unwrap();
+        let position = crowded.position_view();
 
         let cp = refreshed_eval(&net, &crowded);
 
-        let summed = [Color::White, Color::Black].map(|perspective| {
-            let position = crowded.position_view();
-            let threats = active_threats(position, perspective);
-            let mut column = net.feature_bias;
-            for feature in active_features(position, perspective).chain(threats.as_slice().to_vec())
-            {
-                let row = &net.feature_weights()[feature * HIDDEN..(feature + 1) * HIDDEN];
-                for (value, &weight) in column.0.iter_mut().zip(row) {
-                    *value = value.wrapping_add(weight);
-                }
-            }
-            column
-        });
-        let bucket = OutputBucket::for_pieces(crowded.position_view().occupied.count_ones());
-        assert_eq!(
-            cp,
-            net.output(
-                without_threats(&summed[0]),
-                without_threats(&summed[1]),
-                bucket
+        let sums = [Color::White, Color::Black].map(|perspective| {
+            let pieces: Vec<usize> = active_features(position, perspective).collect();
+            let mut threats = Vec::new();
+            active_threat_features(position, perspective, &mut threats);
+            (
+                wrapping_sum(&net.feature_bias, net.feature_weights(), &pieces),
+                wrapping_sum(&Column::ZERO, net.threat_weights(), &threats),
             )
+        });
+        let [(white_pieces, white_threats), (black_pieces, black_threats)] = &sums;
+        let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
+        let expected = net.output(
+            Perspective {
+                pieces: white_pieces,
+                threats: white_threats,
+            },
+            Perspective {
+                pieces: black_pieces,
+                threats: black_threats,
+            },
+            bucket,
         );
+        assert_eq!(cp, expected);
     }
 
     #[test]
