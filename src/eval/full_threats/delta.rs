@@ -7,7 +7,7 @@
 //! relation can still be both added and removed, as when a pawn steps between a rook and
 //! the piece the rook saw through the pawn's square; the two changes cancel in the sums.
 
-use super::{SfPiece, threat_index};
+use super::{SfPiece, ThreatView, threat_tables};
 use crate::eval::{Change, FeatureChanges, PositionView};
 use crate::magics;
 use crate::types::{Bitboard, Color, Move, Piece, PieceKind, StackVec, castling_rook_squares};
@@ -295,6 +295,8 @@ pub(crate) fn threat_feature_changes(
     changes: &mut FeatureChanges<MAX_THREAT_DELTAS>,
 ) {
     changes.clear();
+    let tables = threat_tables();
+    let view = ThreatView::new(perspective, king_sq);
     for delta in deltas.list.as_slice() {
         let (Some(attacker), Some(attacked)) =
             (SfPiece::new(delta.attacker), SfPiece::new(delta.attacked))
@@ -303,7 +305,7 @@ pub(crate) fn threat_feature_changes(
         };
         let from = usize::from(delta.from);
         let to = usize::from(delta.to);
-        if let Some(feature) = threat_index(perspective, attacker, from, to, attacked, king_sq) {
+        if let Some(feature) = tables.index(view, attacker, from, to, attacked) {
             changes.push(feature, delta.action);
         }
     }

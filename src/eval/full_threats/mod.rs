@@ -18,11 +18,21 @@ pub struct SfPiece(u8);
 const SF_PIECE_CODES: usize = 16;
 const COLOR_BIT: u8 = 8;
 
+/// Stockfish's code for each piece, by `Piece::index`: White's 1 to 6, Black's 9 to 14.
+const CODES: [Option<SfPiece>; 13] = {
+    let mut codes = [None; 13];
+    let mut index = 1;
+    while index < 13 {
+        let black = (index > 6) as u8;
+        codes[index] = Some(SfPiece(index as u8 + black * (COLOR_BIT - 6)));
+        index += 1;
+    }
+    codes
+};
+
 impl SfPiece {
-    pub fn new(piece: Piece) -> Option<Self> {
-        let kind = piece.kind()? as u8;
-        let color = piece.color()? as u8;
-        Some(Self(kind + 1 + COLOR_BIT * color))
+    pub const fn new(piece: Piece) -> Option<Self> {
+        CODES[piece.index()]
     }
 
     pub const fn kind_index(self) -> usize {
@@ -31,10 +41,6 @@ impl SfPiece {
 
     pub const fn is_black(self) -> bool {
         self.0 & COLOR_BIT != 0
-    }
-
-    const fn flipped_color(self) -> Self {
-        Self(self.0 ^ COLOR_BIT)
     }
 }
 
@@ -154,32 +160,50 @@ const fn threat_orientation(king_sq: usize) -> usize {
     if king_sq % 8 < 4 { 0 } else { 7 }
 }
 
-/// `FullThreats` feature for `attacker` on `from` hitting `attacked` on `to`, or `None` if
-/// the pair is not an input of the network.
-pub fn threat_index(
-    perspective: Color,
-    attacker: SfPiece,
-    from: usize,
-    to: usize,
-    attacked: SfPiece,
-    king_sq: usize,
-) -> Option<usize> {
-    let tables = threat_tables();
-    let orientation = threat_orientation(king_sq) ^ vertical_flip(perspective);
-    let from = from ^ orientation;
-    let to = to ^ orientation;
-    let (attacker, attacked) = match perspective {
-        Color::White => (attacker, attacked),
-        Color::Black => (attacker.flipped_color(), attacked.flipped_color()),
-    };
-    let index = tables.pair_base[attacker.0 as usize][attacked.0 as usize][usize::from(from < to)]
-        as usize
-        + tables.from_offset[attacker.0 as usize][from] as usize
-        + tables.target_rank[attacker.0 as usize][from][to] as usize;
-    (index < THREAT_DIMENSIONS).then_some(index)
+/// How one perspective numbers threat features: files mirrored for its king's half of the
+/// board, and ranks and colours flipped for Black.
+#[derive(Clone, Copy)]
+struct ThreatView {
+    orientation: usize,
+    color_flip: u8,
 }
 
-pub fn sf_piece_on(position: PositionView, sq: usize) -> Option<SfPiece> {
+impl ThreatView {
+    const fn new(perspective: Color, king_sq: usize) -> Self {
+        Self {
+            orientation: threat_orientation(king_sq) ^ vertical_flip(perspective),
+            color_flip: match perspective {
+                Color::White => 0,
+                Color::Black => COLOR_BIT,
+            },
+        }
+    }
+}
+
+impl ThreatTables {
+    /// `FullThreats` feature for `attacker` on `from` hitting `attacked` on `to`, seen
+    /// with `view`, or `None` if the pair is not an input of the network.
+    fn index(
+        &self,
+        view: ThreatView,
+        attacker: SfPiece,
+        from: usize,
+        to: usize,
+        attacked: SfPiece,
+    ) -> Option<usize> {
+        // The masks change no value but let the compiler drop most bounds checks.
+        let from = (from ^ view.orientation) & 63;
+        let to = (to ^ view.orientation) & 63;
+        let attacker = usize::from((attacker.0 ^ view.color_flip) & 15);
+        let attacked = usize::from((attacked.0 ^ view.color_flip) & 15);
+        let index = self.pair_base[attacker][attacked][usize::from(from < to)] as usize
+            + self.from_offset[attacker][from] as usize
+            + self.target_rank[attacker][from][to] as usize;
+        (index < THREAT_DIMENSIONS).then_some(index)
+    }
+}
+
+pub const fn sf_piece_on(position: PositionView, sq: usize) -> Option<SfPiece> {
     SfPiece::new(position.piece_on[sq])
 }
 
@@ -195,7 +219,8 @@ pub fn attacks_from(piece: SfPiece, from: usize, occupied: Bitboard) -> Bitboard
 
 /// Every active `FullThreats` feature of `perspective`.
 pub fn active_threat_features(position: PositionView, perspective: Color, out: &mut Vec<usize>) {
-    let king_sq = position.king_square(perspective);
+    let tables = threat_tables();
+    let view = ThreatView::new(perspective, position.king_square(perspective));
     let occupied = position.occupied;
     let mut pieces = occupied;
     while pieces != 0 {
@@ -211,7 +236,7 @@ pub fn active_threat_features(position: PositionView, perspective: Color, out: &
             let Some(attacked) = sf_piece_on(position, to) else {
                 continue;
             };
-            if let Some(index) = threat_index(perspective, attacker, from, to, attacked, king_sq) {
+            if let Some(index) = tables.index(view, attacker, from, to, attacked) {
                 out.push(index);
             }
         }
@@ -236,6 +261,23 @@ mod tests {
         black.sort_unstable();
 
         assert_eq!(white, black);
+    }
+
+    #[test]
+    fn piece_codes_are_stockfishs() {
+        for piece in Piece::ALL {
+            let (Some(kind), Some(color)) = (piece.kind(), piece.color()) else {
+                unreachable!("every listed piece has a kind and colour");
+            };
+
+            let code = SfPiece::new(piece);
+
+            assert_eq!(
+                code,
+                Some(SfPiece(kind as u8 + 1 + COLOR_BIT * color as u8))
+            );
+        }
+        assert_eq!(SfPiece::new(Piece::Empty), None);
     }
 
     #[test]
