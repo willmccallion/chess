@@ -313,6 +313,26 @@ mod tests {
     }
 
     #[test]
+    fn a_cloned_board_matches_a_full_refresh_at_and_before_its_root() {
+        nets();
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut board = Board::from_fen(crate::types::START_FEN).unwrap();
+        let mut line = Vec::new();
+        for _ply in 0..40 {
+            let m = random_move(&board, &mut rng).unwrap();
+            line.push((m, board.make_move(m)));
+            assert_incremental_matches_refresh(&mut board);
+        }
+
+        let mut clone = board.clone();
+        assert_incremental_matches_refresh(&mut clone);
+        for (m, undo) in line.into_iter().rev().take(3) {
+            clone.unmake_move(m, undo);
+            assert_incremental_matches_refresh(&mut clone);
+        }
+    }
+
+    #[test]
     fn evaluation_is_symmetric_under_color_flip() {
         nets();
         let pairs = [

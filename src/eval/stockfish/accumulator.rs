@@ -283,11 +283,13 @@ pub struct AccumulatorStack {
     small_cache: RefreshCache<SMALL_HALF>,
 }
 
+/// A copy rooted at the current position, without the line that led to it: a search never
+/// steps back past its root, and a stack that does refreshes as a mid-line board would.
 impl Clone for AccumulatorStack {
     fn clone(&self) -> Self {
         Self {
-            plies: self.plies[..=self.top].to_vec(),
-            top: self.top,
+            plies: vec![self.plies[self.top].clone()],
+            top: 0,
             big_cache: self.big_cache.clone(),
             small_cache: self.small_cache.clone(),
         }
