@@ -327,6 +327,8 @@ pub fn sparse_affine_16(input: &[u8], scrambled: &[i8], biases: &[i32; 16]) -> [
 }
 
 const SPARSE_MAX_INPUTS: usize = 1024;
+/// Independent sums the sparse layer keeps in flight, enough to cover dpbusd's latency.
+const SPARSE_CHAINS: usize = 4;
 const SPARSE_MAX_CHUNKS: usize = SPARSE_MAX_INPUTS / 4;
 
 /// For every 8-bit mask, the positions of its set bits, padded with zeros.
@@ -373,11 +375,12 @@ unsafe fn sparse_affine_16_avx2(input: &[u8], scrambled: &[i8], biases: &[i32; 1
             _mm_storeu_si128(nonzero.as_mut_ptr().add(count).cast(), chunks);
             count += mask.count_ones() as usize;
         }
-        // Two chunks per step into separate sums, so each dpbusd need not wait for the last.
-        let mut low = _mm256_loadu_si256(biases.as_ptr().cast());
-        let mut high = _mm256_loadu_si256(biases.as_ptr().add(8).cast());
-        let mut low_odd = _mm256_setzero_si256();
-        let mut high_odd = _mm256_setzero_si256();
+        // Several chunks per step into separate sums, so each dpbusd need not wait for the
+        // last; the sums meet at the end.
+        let mut low = [_mm256_setzero_si256(); SPARSE_CHAINS];
+        let mut high = [_mm256_setzero_si256(); SPARSE_CHAINS];
+        low[0] = _mm256_loadu_si256(biases.as_ptr().cast());
+        high[0] = _mm256_loadu_si256(biases.as_ptr().add(8).cast());
         let accumulate = |chunk: u16, low: &mut __m256i, high: &mut __m256i| {
             let chunk = usize::from(chunk);
             let x = _mm256_set1_epi32(input.as_ptr().add(chunk * 4).cast::<i32>().read_unaligned());
@@ -385,16 +388,23 @@ unsafe fn sparse_affine_16_avx2(input: &[u8], scrambled: &[i8], biases: &[i32; 1
             *low = dpbusd(*low, x, _mm256_loadu_si256(w.cast()));
             *high = dpbusd(*high, x, _mm256_loadu_si256(w.add(32).cast()));
         };
-        let (pairs, last) = nonzero[..count].as_chunks::<2>();
-        for &[even, odd] in pairs {
-            accumulate(even, &mut low, &mut high);
-            accumulate(odd, &mut low_odd, &mut high_odd);
+        let (groups, rest) = nonzero[..count].as_chunks::<SPARSE_CHAINS>();
+        for group in groups {
+            for (k, &chunk) in group.iter().enumerate() {
+                accumulate(chunk, &mut low[k], &mut high[k]);
+            }
         }
-        if let [chunk] = *last {
-            accumulate(chunk, &mut low, &mut high);
+        for (k, &chunk) in rest.iter().enumerate() {
+            accumulate(chunk, &mut low[k], &mut high[k]);
         }
-        low = _mm256_add_epi32(low, low_odd);
-        high = _mm256_add_epi32(high, high_odd);
+        let low = low
+            .into_iter()
+            .reduce(|a, b| _mm256_add_epi32(a, b))
+            .unwrap_or(low[0]);
+        let high = high
+            .into_iter()
+            .reduce(|a, b| _mm256_add_epi32(a, b))
+            .unwrap_or(high[0]);
         let mut out = [0i32; 16];
         _mm256_storeu_si256(out.as_mut_ptr().cast(), low);
         _mm256_storeu_si256(out.as_mut_ptr().add(8).cast(), high);
