@@ -27,6 +27,8 @@ pub type Network = ValueTrainer<AdamWOptimiser, PiecesAndThreats, MaterialCount<
 /// Clipping for the input weights, which the engine quantises within ±QA so that a piece
 /// input and a threat input for each of 32 pieces cannot overflow its accumulator.
 const INPUT_WEIGHT_LIMIT: f32 = 0.99;
+/// Roughly how many inputs a position activates: a piece input per piece, and a few threats.
+const ACTIVE_INPUTS: usize = 32;
 
 /// A freshly initialised network, saving checkpoints in the engine's format: the first
 /// layer quantised to i16, the next to i8, and the small layers after as floats. Every
@@ -53,6 +55,8 @@ pub fn network() -> Network {
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
             let l0 = builder.new_affine("l0", INPUTS, HIDDEN);
+            // Scaled for the inputs a position activates, not every input there is.
+            l0.init_with_effective_input_size(ACTIVE_INPUTS);
             let l1 = builder.new_affine("l1", L1_INPUTS, OUTPUT_BUCKETS * L1);
             let l2 = builder.new_affine("l2", L1, OUTPUT_BUCKETS * L2);
             let l3 = builder.new_affine("l3", L2, OUTPUT_BUCKETS);
