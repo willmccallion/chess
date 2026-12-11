@@ -15,18 +15,18 @@ use std::path::Path;
 pub const PIECE_SQUARE_INPUTS: usize = 768;
 /// Each side's king square to its input bucket, for files a–d, rank 1 first.
 ///
-/// The board is mirrored when the king is on e–h. The buckets are the corners and centre
-/// of the back rank, the second rank, and the rest.
+/// The board is mirrored when the king is on e–h. Each square of the first two ranks has
+/// its own bucket; further up, pairs of files share one, and pairs of ranks from the fifth.
 #[rustfmt::skip]
 pub const KING_BUCKET_LAYOUT: [usize; 32] = [
-    0, 0, 1, 1,
-    2, 2, 2, 2,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
+     0,  1,  2,  3,
+     4,  5,  6,  7,
+     8,  8,  9,  9,
+    10, 10, 11, 11,
+    12, 12, 13, 13,
+    12, 12, 13, 13,
+    14, 14, 15, 15,
+    14, 14, 15, 15,
 ];
 pub const KING_BUCKETS: usize = bucket_count(&KING_BUCKET_LAYOUT);
 /// Every king bucket's piece inputs.
