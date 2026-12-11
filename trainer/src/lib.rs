@@ -11,7 +11,9 @@ use bullet::game::outputs::MaterialCount;
 use bullet::nn::optimiser::{AdamW, AdamWOptimiser, AdamWParams};
 use bullet::trainer::save::SavedFormat;
 use bullet::value::{ValueTrainer, ValueTrainerBuilder};
-use chess::eval::own::{HIDDEN, INPUTS, KING_BUCKETS, OUTPUT_BUCKETS, QA, QB};
+use chess::eval::own::{
+    HIDDEN, INPUTS, KING_BUCKETS, L1, L1_INPUTS, L2, OUTPUT_BUCKETS, PAIRS, Q_L1, QA,
+};
 
 // Several king buckets want a factoriser shared across them, shaped to leave the threat
 // inputs out; it has to be rebuilt before the layout gets more than one bucket.
@@ -26,7 +28,9 @@ pub type Network = ValueTrainer<AdamWOptimiser, PiecesAndThreats, MaterialCount<
 /// input and a threat input for each of 32 pieces cannot overflow its accumulator.
 const INPUT_WEIGHT_LIMIT: f32 = 0.99;
 
-/// A freshly initialised network, saving checkpoints in the engine's format.
+/// A freshly initialised network, saving checkpoints in the engine's format: the first
+/// layer quantised to i16, the next to i8, and the small layers after as floats. Every
+/// layer after the accumulators is stored output row by output row.
 pub fn network() -> Network {
     let mut network = ValueTrainerBuilder::default()
         .dual_perspective()
@@ -36,21 +40,31 @@ pub fn network() -> Network {
         .save_format(&[
             SavedFormat::id("l0w").round().quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            // Bucket by bucket, as the engine reads it.
             SavedFormat::id("l1w")
+                .transpose()
                 .round()
-                .quantise::<i16>(QB)
-                .transpose(),
-            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+                .quantise::<i8>(Q_L1),
+            SavedFormat::id("l1b"),
+            SavedFormat::id("l2w").transpose(),
+            SavedFormat::id("l2b"),
+            SavedFormat::id("l3w").transpose(),
+            SavedFormat::id("l3b"),
         ])
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
             let l0 = builder.new_affine("l0", INPUTS, HIDDEN);
-            let l1 = builder.new_affine("l1", 2 * HIDDEN, OUTPUT_BUCKETS);
-            let stm_hidden = l0.forward(stm_inputs).screlu();
-            let ntm_hidden = l0.forward(ntm_inputs).screlu();
-            l1.forward(stm_hidden.concat(ntm_hidden))
-                .select(output_buckets)
+            let l1 = builder.new_affine("l1", L1_INPUTS, OUTPUT_BUCKETS * L1);
+            let l2 = builder.new_affine("l2", L1, OUTPUT_BUCKETS * L2);
+            let l3 = builder.new_affine("l3", L2, OUTPUT_BUCKETS);
+            // Each accumulator, clipped, with its first half multiplied by its second.
+            let activations = |inputs| {
+                let half = |start, end| l0.slice(start, end).forward(inputs).crelu();
+                half(0, PAIRS) * half(PAIRS, HIDDEN)
+            };
+            let hidden = activations(stm_inputs).concat(activations(ntm_inputs));
+            let hidden = l1.forward(hidden).select(output_buckets).screlu();
+            let hidden = l2.forward(hidden).select(output_buckets).screlu();
+            l3.forward(hidden).select(output_buckets)
         });
     let clipping = AdamWParams {
         max_weight: INPUT_WEIGHT_LIMIT,

@@ -9,8 +9,8 @@ mod validation;
 
 pub use accumulator::{AccumulatorStack, active_features};
 pub use network::{
-    EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, NetLoadError, Network,
-    OUTPUT_BUCKETS, OutputBucket, PIECE_SQUARE_INPUTS, Perspective, QA, QB,
+    EVAL_SCALE, HIDDEN, INPUTS, KING_BUCKET_LAYOUT, KING_BUCKETS, L1, L1_INPUTS, L2, NetLoadError,
+    Network, OUTPUT_BUCKETS, OutputBucket, PAIRS, PIECE_SQUARE_INPUTS, Perspective, Q_L1, QA,
 };
 pub use threats::{Army, MAX_THREATS, THREAT_INPUTS, THREAT_OFFSET, active_threats, hanging};
 pub use validation::{WdlShare, position_loss};
@@ -97,7 +97,7 @@ impl IncrementalState for AccumulatorStack {
 #[cfg(test)]
 mod tests {
     use super::accumulator::{KingView, feature_index};
-    use super::network::tests::{net_bytes, without_threats};
+    use super::network::tests::{net_bytes, varied_stack, without_threats};
     use super::*;
     use crate::board::Board;
     use crate::types::{Color, MoveList, PieceKind};
@@ -107,12 +107,7 @@ mod tests {
     /// A network with small pseudo-random weights, so every feature matters.
     fn random_net() -> Network {
         let weight = |a: usize, b: usize| ((a * 7919 + b * 104_729) % 61) as i16 - 30;
-        let bytes = net_bytes(
-            weight,
-            |h| weight(h, 3),
-            |bucket, h| weight(h, 11 + bucket),
-            |bucket| 500 - 40 * bucket as i16,
-        );
+        let bytes = net_bytes(weight, |h| weight(h, 3) + 60, varied_stack);
         Network::from_bytes(&bytes).unwrap()
     }
 
@@ -165,6 +160,24 @@ mod tests {
             white_pawn_a2,
             PIECE_SQUARE_INPUTS * KING_BUCKET_LAYOUT[8] + 8
         );
+    }
+
+    #[test]
+    fn the_test_network_tells_positions_apart() {
+        let net = random_net();
+        let fens = [
+            crate::types::START_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "4k3/8/8/8/8/8/8/4K2Q w - - 0 1",
+        ];
+
+        let evals: std::collections::HashSet<i32> = fens
+            .iter()
+            .map(|fen| refreshed_eval(&net, &Board::from_fen(fen).unwrap()).get())
+            .collect();
+
+        assert_eq!(evals.len(), fens.len(), "{evals:?}");
     }
 
     #[test]

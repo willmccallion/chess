@@ -1,8 +1,6 @@
-//! SIMD kernels for Stockfish's network layers; the accumulator kernels are shared in
-//! `crate::eval::simd`.
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-use crate::eval::simd::horizontal_sum;
+//! SIMD kernels for the layers after a network's accumulators: the pairwise product that
+//! turns accumulators into 8-bit activations, and 8-bit dense and sparse affine layers. The
+//! accumulator kernels are in `crate::eval::simd`.
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -12,8 +10,18 @@ use std::arch::x86_64::{
     _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32,
     _mm256_setzero_si256, _mm256_slli_epi16, _mm256_storeu_si256,
 };
+#[cfg(all(
+    feature = "stockfish-nnue",
+    target_arch = "x86_64",
+    target_feature = "avx2"
+))]
+use std::arch::x86_64::{
+    _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_castsi256_si128,
+    _mm256_extracti128_si256,
+};
 
 /// Dot product of activations (0..=127) and weights; exact for any length.
+#[cfg(feature = "stockfish-nnue")]
 #[inline(always)]
 pub fn dot_u8_i8(input: &[u8], weights: &[i8]) -> i32 {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -27,7 +35,7 @@ pub fn dot_u8_i8(input: &[u8], weights: &[i8]) -> i32 {
 }
 
 #[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
-pub(crate) fn dot_u8_i8_scalar(input: &[u8], weights: &[i8]) -> i32 {
+pub fn dot_u8_i8_scalar(input: &[u8], weights: &[i8]) -> i32 {
     input
         .iter()
         .zip(weights)
@@ -57,7 +65,31 @@ fn dpbusd(acc: __m256i, x: __m256i, w: __m256i) -> __m256i {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+/// Sum of the eight i32 lanes of `v`.
+///
+/// # Safety
+/// AVX2 must be available.
+#[cfg(all(
+    feature = "stockfish-nnue",
+    target_arch = "x86_64",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+unsafe fn horizontal_sum(v: __m256i) -> i32 {
+    // SAFETY: the caller guarantees AVX2.
+    unsafe {
+        let quad = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        let pair = _mm_add_epi32(quad, _mm_shuffle_epi32(quad, 0b01_00_11_10));
+        let single = _mm_add_epi32(pair, _mm_shuffle_epi32(pair, 0b10_11_00_01));
+        _mm_cvtsi128_si32(single)
+    }
+}
+
+#[cfg(all(
+    feature = "stockfish-nnue",
+    target_arch = "x86_64",
+    target_feature = "avx2"
+))]
 #[inline(always)]
 fn dot_u8_i8_avx2(input: &[u8], weights: &[i8]) -> i32 {
     const LANES: usize = 32;
@@ -260,6 +292,7 @@ unsafe fn sparse_affine_16_avx2(input: &[u8], scrambled: &[i8], biases: &[i32; 1
 mod tests {
     use super::*;
 
+    #[cfg(feature = "stockfish-nnue")]
     #[test]
     fn simd_dot_product_matches_scalar_at_extreme_values() {
         let lengths = [32usize, 512, 37];
