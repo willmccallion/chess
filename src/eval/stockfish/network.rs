@@ -10,7 +10,9 @@ use super::features::{active_psq_features, active_threat_features};
 use super::net_file::{FeatureTransformer, LayerStack, Network, ThreatWeights};
 use crate::board::Board;
 use crate::eval::PositionView;
-use crate::eval::layer_simd::{dot_u8_i8, pairwise_clipped_product, sparse_affine_16};
+use crate::eval::layer_simd::{
+    PairwiseRounding, dot_u8_i8, pairwise_clipped_product, sparse_affine_16,
+};
 use crate::types::Color;
 
 /// One perspective's accumulated first-layer sums.
@@ -143,6 +145,7 @@ pub fn transform(
             &psq[pair..half],
             threat.map(|t| (&t[..pair], &t[pair..half])),
             clip,
+            PairwiseRounding::Down,
             &mut output[p * pair..(p + 1) * pair],
         );
     }

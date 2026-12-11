@@ -4,7 +4,9 @@
 //! count turns into the evaluation.
 
 use super::threats::THREAT_INPUTS;
-use crate::eval::layer_simd::{pairwise_clipped_product, scramble_for_sparse, sparse_affine_16};
+use crate::eval::layer_simd::{
+    PairwiseRounding, pairwise_clipped_product, scramble_for_sparse, sparse_affine_16,
+};
 use crate::eval::simd::update_rows;
 use crate::types::Centipawns;
 use std::fmt;
@@ -38,7 +40,7 @@ const QA_I32: i32 = QA as i32;
 /// Stockfish 18's, which the search's margins were tuned for.
 pub const EVAL_SCALE: i32 = 115;
 
-/// The pairwise product is stored as `clip(a) × clip(b) / 512`, so a stored activation
+/// The pairwise product is stored as `clip(a) × clip(b) / 512`, rounded, so a stored activation
 /// times this is the product of the two halves as fractions of `QA`.
 const PAIRWISE_SHIFT: f32 = 512.0;
 /// Turns an 8-bit layer sum back into the float the trainer computed.
@@ -329,7 +331,7 @@ impl Network {
         let mut summed = *side.accumulator;
         update_rows(&mut summed.0, self.feature_weights(), side.threats, &[]);
         let (first, second) = summed.0.split_at(PAIRS);
-        pairwise_clipped_product(first, second, None, QA, out);
+        pairwise_clipped_product(first, second, None, QA, PairwiseRounding::Nearest, out);
     }
 }
 
