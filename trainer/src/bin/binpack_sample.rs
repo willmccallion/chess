@@ -40,9 +40,10 @@ fn main() -> Result<(), String> {
     let args = Args::parse();
     let name = args.binpack.display();
     let file = File::open(&args.binpack).map_err(|e| format!("opening {name}: {e}"))?;
-    let mut reader =
-        CompressedTrainingDataEntryReader::new(file).map_err(|e| format!("reading {name}: {e:?}"))?;
-    let out = File::create(&args.out).map_err(|e| format!("creating {}: {e}", args.out.display()))?;
+    let mut reader = CompressedTrainingDataEntryReader::new(file)
+        .map_err(|e| format!("reading {name}: {e:?}"))?;
+    let out =
+        File::create(&args.out).map_err(|e| format!("creating {}: {e}", args.out.display()))?;
     let mut out = BufWriter::new(out);
     let (mut eligible, mut written) = (0u64, 0u64);
     while reader.has_next() {
@@ -60,7 +61,8 @@ fn main() -> Result<(), String> {
         writeln!(out, "{line}").map_err(|e| format!("writing {}: {e}", args.out.display()))?;
         written += 1;
     }
-    out.flush().map_err(|e| format!("writing {}: {e}", args.out.display()))?;
+    out.flush()
+        .map_err(|e| format!("writing {}: {e}", args.out.display()))?;
     println!("wrote {written} of {eligible} filtered positions");
     Ok(())
 }

@@ -17,3 +17,4 @@ chess = { path = "..", default-features = false }
 clap = { version = "4", features = ["derive"] }
 # The version bullet reads binpacks with, so the two agree on the format.
 sfbinpack = "0.6.5"
+rand = "0.8"
