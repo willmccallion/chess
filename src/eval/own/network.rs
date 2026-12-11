@@ -5,9 +5,8 @@
 
 use super::threats::THREAT_INPUTS;
 use crate::eval::layer_simd::{
-    PairwiseRounding, pairwise_clipped_product, scramble_for_sparse, sparse_affine_16,
+    PairwiseRounding, pairwise_with_rows, scramble_for_sparse, sparse_affine_16,
 };
-use crate::eval::simd::update_rows;
 use crate::types::Centipawns;
 use std::fmt;
 use std::path::Path;
@@ -351,10 +350,14 @@ impl Network {
     /// One perspective's 8-bit activations: its accumulator with its threat inputs added,
     /// clipped, and each of the first half's values multiplied by its twin in the second.
     fn activate(&self, side: Perspective, out: &mut [u8]) {
-        let mut summed = *side.accumulator;
-        update_rows(&mut summed.0, self.feature_weights(), side.threats, &[]);
-        let (first, second) = summed.0.split_at(PAIRS);
-        pairwise_clipped_product(first, second, None, QA, PairwiseRounding::Nearest, out);
+        pairwise_with_rows(
+            &side.accumulator.0,
+            self.feature_weights(),
+            side.threats,
+            QA,
+            PairwiseRounding::Nearest,
+            out,
+        );
     }
 }
 
