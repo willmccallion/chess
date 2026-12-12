@@ -72,6 +72,10 @@ struct Args {
     /// Start from the weights of this checkpoint directory, with a fresh optimiser
     #[arg(long)]
     from: Option<String>,
+    /// Score units per unit of the logistic that turns a score into an expected result,
+    /// for data scored on another scale than the format's usual one (`binpack_stats` fits it)
+    #[arg(long)]
+    score_scale: Option<f32>,
 }
 
 fn main() -> Result<(), String> {
@@ -98,7 +102,7 @@ fn main() -> Result<(), String> {
 
     let schedule = TrainingSchedule {
         net_id: args.net_id,
-        eval_scale: format.score_scale(),
+        eval_scale: args.score_scale.unwrap_or_else(|| format.score_scale()),
         steps: TrainingSteps {
             batch_size: BATCH_SIZE,
             batches_per_superbatch: BATCHES_PER_SUPERBATCH,
