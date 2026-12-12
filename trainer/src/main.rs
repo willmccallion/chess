@@ -7,6 +7,7 @@ use bullet::value::loader::{DirectSequentialDataLoader, SfBinpackLoader};
 use chess::eval::own::{EVAL_SCALE, WdlShare};
 use chess_trainer::binpack::{self, is_quiet_training_position};
 use clap::Parser;
+use std::fs::File;
 
 const BATCH_SIZE: usize = 16_384;
 /// About 100M positions per superbatch.
@@ -68,6 +69,9 @@ struct Args {
     /// Threads that load data while the GPU trains
     #[arg(long, default_value_t = 4)]
     threads: usize,
+    /// Start from the weights of this checkpoint directory, with a fresh optimiser
+    #[arg(long)]
+    from: Option<String>,
 }
 
 fn main() -> Result<(), String> {
@@ -82,6 +86,15 @@ fn main() -> Result<(), String> {
     }
 
     let mut trainer = chess_trainer::network();
+    if let Some(checkpoint) = &args.from {
+        let weights = format!("{checkpoint}/optimiser_state/weights.bin");
+        // bullet unwraps its own open of this file, so report a bad path here.
+        File::open(&weights).map_err(|e| format!("{weights}: {e}"))?;
+        trainer
+            .optimiser
+            .load_weights_from_file(&weights)
+            .map_err(|e| format!("loading {weights}: {e:?}"))?;
+    }
 
     let schedule = TrainingSchedule {
         net_id: args.net_id,
