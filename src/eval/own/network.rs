@@ -47,7 +47,7 @@ pub const OUTPUT_BUCKETS: usize = 8;
 /// Quantisation of the first layer's weights and biases.
 pub const QA: i16 = 255;
 /// Quantisation of the weights of the first layer after the accumulators.
-pub const Q_L1: i16 = 64;
+pub const Q_L1: i16 = 128;
 const QA_I32: i32 = QA as i32;
 /// Centipawns per unit of the network's output. Chosen so the network's centipawns match
 /// Stockfish 18's, which the search's margins were tuned for.
