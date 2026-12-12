@@ -106,7 +106,7 @@ search_params! {
     razor_margin("RazorMargin"): SearchScore = 399, 100..=800, step 40;
     razor_depth_sq_margin("RazorDepthSqMargin"): SearchScore = 247, 50..=500, step 25;
     nmp_base_reduction("NmpBaseReduction"): Depth = 4, 2..=6, step 1;
-    nmp_depth_divisor("NmpDepthDivisor"): i32 = 2, 2..=6, step 1;
+    nmp_depth_divisor("NmpDepthDivisor"): i32 = 2, 1..=6, step 1;
     nmp_eval_divisor("NmpEvalDivisor"): SearchScore = 204, 80..=400, step 20;
     futility_base("FutilityBase"): SearchScore = 97, 30..=250, step 10;
     futility_per_depth("FutilityPerDepth"): SearchScore = 99, 30..=250, step 10;
@@ -135,7 +135,7 @@ search_params! {
     probcut_reduction("ProbcutReduction"): Depth = 4, 2..=6, step 1;
     singular_min_depth("SingularMinDepth"): Depth = 8, 4..=12, step 1;
     singular_tt_depth_margin("SingularTtDepthMargin"): Depth = 4, 1..=6, step 1;
-    lmr_min_depth("LmrMinDepth"): Depth = 2, 2..=5, step 1;
+    lmr_min_depth("LmrMinDepth"): Depth = 2, 1..=5, step 1;
     lmr_non_pv_x1024("LmrNonPv"): i32 = 991, 0..=2048, step 64;
     lmr_cut_node_x1024("LmrCutNode"): i32 = 1017, 0..=2048, step 64;
     lmr_not_improving_x1024("LmrNotImproving"): i32 = 1020, 0..=2048, step 64;
