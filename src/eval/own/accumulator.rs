@@ -1,8 +1,10 @@
 //! Accumulators for every position on the current line, each summing a side's piece and
 //! threat inputs, updated lazily from the piece and threat changes each move records. A
-//! side's features depend on where its king is, so a king move that changes that side's view
-//! rebuilds its accumulator instead: its piece sum from the last one that side had with the
-//! new view and the pieces that have moved since, then every threat.
+//! side's piece features depend on its king's view, so a king move that changes it swaps the
+//! piece sum of the old view for that of the new, each kept from the last time that side had
+//! the view and brought up to date with the pieces that have moved since. Its threat features
+//! depend only on which half of the board its king is on, so crossing between the d and e
+//! files rebuilds the accumulator from the new view's piece sum and every threat.
 
 use super::network::{Column, KING_BUCKET_LAYOUT, KING_BUCKETS, Network, PIECE_SQUARE_INPUTS};
 use crate::eval::full_threats::active_threat_features;
@@ -59,6 +61,10 @@ impl KingView {
     /// This view's slot among the `VIEWS` a side can have.
     const fn index(self) -> usize {
         2 * (self.bucket_offset / PIECE_SQUARE_INPUTS) + self.file_flip % 2
+    }
+
+    const fn is_mirrored(self) -> bool {
+        self.file_flip != 0
     }
 }
 
@@ -117,12 +123,55 @@ fn king_views(perspective: Color, changes: &[PieceChange]) -> Option<(KingView, 
     ))
 }
 
-/// Whether `perspective`'s accumulator cannot follow from the previous position's after a
-/// move that made `changes` and recorded `threats`. Threats depend on the view only through
-/// its mirroring, so a change of view covers them too.
-fn needs_rebuild(perspective: Color, changes: &[PieceChange], threats: &ThreatDeltas) -> bool {
-    threats.overflowed
-        || king_views(perspective, changes).is_some_and(|(before, after)| before != after)
+/// How a side's accumulator follows from the previous position's after a move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    /// By the move's piece and threat changes.
+    Update,
+    /// The king moved to this view on the same half of the board: the threats still follow
+    /// by the move's changes, but the piece sum is swapped for this view's.
+    SwitchView(KingView),
+    /// From every piece and threat.
+    Rebuild,
+}
+
+/// How `perspective`'s accumulator follows after a move that made `changes` and recorded
+/// `threats`.
+fn link(perspective: Color, changes: &[PieceChange], threats: &ThreatDeltas) -> Link {
+    if threats.overflowed {
+        return Link::Rebuild;
+    }
+    match king_views(perspective, changes) {
+        Some((before, after)) if before.is_mirrored() != after.is_mirrored() => Link::Rebuild,
+        Some((before, after)) if before != after => Link::SwitchView(after),
+        _ => Link::Update,
+    }
+}
+
+/// How to bring a side's accumulator up to the current position.
+enum Route {
+    /// Apply every move since ply `base`.
+    Update {
+        base: usize,
+    },
+    /// Apply every move since ply `base`, swapping views at ply `switch`.
+    SwitchView {
+        base: usize,
+        switch: usize,
+        view: KingView,
+    },
+    Rebuild,
+}
+
+/// Undoes `changes` on each piece's squares.
+fn undo_changes(pieces: &mut [Bitboard; 13], changes: &[PieceChange]) {
+    for change in changes {
+        let square = 1 << change.sq;
+        match change.action {
+            Change::Add => pieces[change.piece.index()] &= !square,
+            Change::Remove => pieces[change.piece.index()] |= square,
+        }
+    }
 }
 
 /// Every view a side can have: each king bucket, mirrored or not.
@@ -150,16 +199,34 @@ impl Rebuilt {
         }
     }
 
-    /// Features to add and remove, as seen with `view`, to turn these pieces into `position`'s.
+    /// Brings the piece sum, seen by `perspective` with `view`, up to `pieces`.
+    fn bring_to(
+        &mut self,
+        net: &Network,
+        pieces: &[Bitboard; 13],
+        perspective: Color,
+        view: KingView,
+    ) {
+        let features = self.changes_to(pieces, perspective, view);
+        update_rows(
+            &mut self.piece_sums.0,
+            net.feature_weights(),
+            features.adds.as_slice(),
+            features.subs.as_slice(),
+        );
+        self.pieces = *pieces;
+    }
+
+    /// Features to add and remove, as seen with `view`, to turn these pieces into `pieces`.
     fn changes_to(
         &self,
-        position: PositionView,
+        pieces: &[Bitboard; 13],
         perspective: Color,
         view: KingView,
     ) -> FeatureChanges<MAX_PIECES> {
         let mut features = FeatureChanges::default();
         for piece in Piece::ALL {
-            let now = position.piece_bb[piece.index()];
+            let now = pieces[piece.index()];
             let before = self.pieces[piece.index()];
             for (squares, change) in [
                 (now & !before, Change::Add),
@@ -200,8 +267,8 @@ struct Ply {
     views: [KingView; 2],
     /// Indexed by perspective.
     computed: [bool; 2],
-    /// Whether a side's accumulator cannot be updated from the previous position's.
-    rebuilds: [bool; 2],
+    /// How each side's accumulator follows from the previous position's.
+    links: [Link; 2],
 }
 
 impl Ply {
@@ -212,7 +279,7 @@ impl Ply {
             accumulators: [Column::ZERO; 2],
             views: [KingView::new(Color::White, 0); 2],
             computed: [false; 2],
-            rebuilds: [false; 2],
+            links: [Link::Update; 2],
         }
     }
 }
@@ -273,8 +340,7 @@ impl AccumulatorStack {
         record_piece_changes(before, m, &mut ply.changes);
         delta::record_move(before, m, &mut ply.threat_changes);
         let (changes, threats) = (ply.changes.as_slice(), &ply.threat_changes);
-        ply.rebuilds =
-            [Color::White, Color::Black].map(|side| needs_rebuild(side, changes, threats));
+        ply.links = [Color::White, Color::Black].map(|side| link(side, changes, threats));
     }
 
     /// Steps back a move. Past the first ply the stack recorded, as on a
@@ -291,43 +357,62 @@ impl AccumulatorStack {
     /// Accumulators of the current position, which is `position`, indexed by perspective.
     pub fn current(&mut self, net: &Network, position: PositionView) -> &Pair {
         for perspective in [Color::White, Color::Black] {
-            match self.update_base(perspective) {
-                Some(base) => self.update_from(net, base, position, perspective),
-                None => self.rebuild_top(net, position, perspective),
+            match self.route(perspective) {
+                Route::Update { base } => {
+                    self.update_from(net, base, self.top, position, perspective);
+                }
+                Route::SwitchView { base, switch, view } => {
+                    self.update_from(net, base, switch - 1, position, perspective);
+                    self.switch_view(net, switch, view, position, perspective);
+                    self.update_from(net, switch, self.top, position, perspective);
+                }
+                Route::Rebuild => self.rebuild_top(net, position, perspective),
             }
         }
         &self.plies[self.top].accumulators
     }
 
-    /// The latest ply whose `perspective` accumulator is computed, if every move since can
-    /// be applied to it as an update.
-    fn update_base(&self, perspective: Color) -> Option<usize> {
+    /// How to bring `perspective`'s accumulator up to date: from the latest ply where it is
+    /// computed, if the moves since change its view at most once and on the same half.
+    fn route(&self, perspective: Color) -> Route {
         let side = perspective as usize;
+        let mut switch = None;
         for index in (0..=self.top).rev() {
             let ply = &self.plies[index];
             if ply.computed[side] {
-                return Some(index);
+                return match switch {
+                    None => Route::Update { base: index },
+                    Some((switch, view)) => Route::SwitchView {
+                        base: index,
+                        switch,
+                        view,
+                    },
+                };
             }
-            if ply.rebuilds[side] {
-                return None;
+            match ply.links[side] {
+                Link::Update => {}
+                Link::SwitchView(view) if switch.is_none() => switch = Some((index, view)),
+                Link::SwitchView(_) | Link::Rebuild => return Route::Rebuild,
             }
         }
-        None
+        Route::Rebuild
     }
 
-    /// Applies each move's piece and threat changes since `base`. The view stayed the same,
-    /// so the current position's king orients every threat change.
+    /// Applies each move's piece and threat changes after ply `base` up to ply `end`. The
+    /// king stayed on its half of the board, so the current position's king orients every
+    /// threat change.
     fn update_from(
         &mut self,
         net: &Network,
         base: usize,
+        end: usize,
         position: PositionView,
         perspective: Color,
     ) {
         let side = perspective as usize;
         let king_square = position.king_square(perspective);
         let mut threats = FeatureChanges::default();
-        for index in base + 1..=self.top {
+        for index in base + 1..=end {
             let (before, after) = self.plies.split_at_mut(index);
             let (parent, ply) = (&before[index - 1], &mut after[0]);
             let view = parent.views[side];
@@ -357,21 +442,72 @@ impl AccumulatorStack {
         }
     }
 
+    /// Computes ply `switch`, whose move took the king to `view` on the same half of the
+    /// board, from the ply before: that ply's piece sum swapped for `view`'s, and the move's
+    /// threat changes.
+    fn switch_view(
+        &mut self,
+        net: &Network,
+        switch: usize,
+        view: KingView,
+        position: PositionView,
+        perspective: Color,
+    ) {
+        let side = perspective as usize;
+        let after = self.pieces_at(switch, position);
+        let mut before = after;
+        undo_changes(&mut before, self.plies[switch].changes.as_slice());
+        let mut threats = FeatureChanges::default();
+        let king_square = position.king_square(perspective);
+        let (earlier, later) = self.plies.split_at_mut(switch);
+        let (parent, ply) = (&earlier[switch - 1], &mut later[0]);
+        threat_feature_changes(&ply.threat_changes, perspective, king_square, &mut threats);
+
+        let old = rebuilt_with(&mut self.rebuilt, net, perspective, parent.views[side]);
+        old.bring_to(net, &before, perspective, parent.views[side]);
+        update_rows_from_both(
+            &parent.accumulators[side].0,
+            &mut ply.accumulators[side].0,
+            &RowChanges {
+                rows: old.piece_sums.0.as_slice(),
+                adds: &[],
+                subs: &[0],
+            },
+            &RowChanges {
+                rows: net.threat_weights(),
+                adds: threats.adds.as_slice(),
+                subs: threats.subs.as_slice(),
+            },
+        );
+        let new = rebuilt_with(&mut self.rebuilt, net, perspective, view);
+        new.bring_to(net, &after, perspective, view);
+        update_rows(
+            &mut ply.accumulators[side].0,
+            new.piece_sums.0.as_slice(),
+            &[0],
+            &[],
+        );
+        ply.views[side] = view;
+        ply.computed[side] = true;
+    }
+
+    /// Each piece's squares at ply `index`, from the current position's, which is
+    /// `position`, by undoing every move since, latest first.
+    fn pieces_at(&self, index: usize, position: PositionView) -> [Bitboard; 13] {
+        let mut pieces = *position.piece_bb;
+        for ply in self.plies[index + 1..=self.top].iter().rev() {
+            undo_changes(&mut pieces, ply.changes.as_slice());
+        }
+        pieces
+    }
+
     /// Brings the piece sum last rebuilt with the current view up to `position`, then adds
     /// every threat to it.
     fn rebuild_top(&mut self, net: &Network, position: PositionView, perspective: Color) {
         let side = perspective as usize;
         let view = KingView::of(position, perspective);
-        let rebuilt =
-            self.rebuilt[side * VIEWS + view.index()].get_or_insert_with(|| Rebuilt::empty(net));
-        let features = rebuilt.changes_to(position, perspective, view);
-        update_rows(
-            &mut rebuilt.piece_sums.0,
-            net.feature_weights(),
-            features.adds.as_slice(),
-            features.subs.as_slice(),
-        );
-        rebuilt.pieces = *position.piece_bb;
+        let rebuilt = rebuilt_with(&mut self.rebuilt, net, perspective, view);
+        rebuilt.bring_to(net, position.piece_bb, perspective, view);
         self.threat_features.clear();
         active_threat_features(position, perspective, &mut self.threat_features);
         let ply = &mut self.plies[self.top];
@@ -385,4 +521,14 @@ impl AccumulatorStack {
         ply.views[side] = view;
         ply.computed[side] = true;
     }
+}
+
+/// `perspective`'s piece sum last rebuilt with `view`, among every side's and view's.
+fn rebuilt_with<'a>(
+    rebuilt: &'a mut [Option<Rebuilt>],
+    net: &Network,
+    perspective: Color,
+    view: KingView,
+) -> &'a mut Rebuilt {
+    rebuilt[perspective as usize * VIEWS + view.index()].get_or_insert_with(|| Rebuilt::empty(net))
 }

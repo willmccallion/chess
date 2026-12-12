@@ -238,6 +238,35 @@ mod tests {
     }
 
     #[test]
+    fn king_moves_that_change_view_on_one_half_evaluate_as_a_fresh_evaluation() {
+        let net = random_net();
+        // Kb1-b2 and Kb2-c3 change White's king bucket without leaving files a–d, as Kg8-f8
+        // does Black's on the mirrored half; Kf8-e8 stays mirrored. The knight's return
+        // after the king move needs undoing in order to find where the pieces stood.
+        let lines: [&[&str]; 4] = [
+            &["a2a3", "h7h6", "b1b2", "h6h5"],
+            &["b1b2"],
+            &["b1b2", "g8f8", "b2c3", "f8e8"],
+            &["b1b2", "c6d4", "a2a3", "d4c6"],
+        ];
+        for line in lines {
+            let mut board =
+                Board::from_fen("6k1/pp3ppp/2n1b3/8/8/3NB3/P4PPP/1K6 w - - 0 1").unwrap();
+            let mut state = net.new_state();
+            net.evaluate(&mut state, board.position_view());
+            for uci in line {
+                let m = crate::uci_io::parse_uci_move(&board, uci).unwrap();
+                state.push_move(board.position_view(), m);
+                board.make_move(m);
+            }
+
+            let incremental = net.evaluate(&mut state, board.position_view());
+
+            assert_eq!(incremental, refreshed_eval(&net, &board), "{line:?}");
+        }
+    }
+
+    #[test]
     fn a_cloned_state_evaluates_its_position_and_earlier_ones_as_a_fresh_one_does() {
         let net = random_net();
         let mut rng = StdRng::seed_from_u64(5);
