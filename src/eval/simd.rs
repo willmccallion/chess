@@ -4,7 +4,7 @@
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use std::arch::x86_64::{
     __m256i, _mm_loadu_si128, _mm256_add_epi16, _mm256_cvtepi8_epi16, _mm256_loadu_si256,
-    _mm256_setzero_si256, _mm256_storeu_si256, _mm256_sub_epi16,
+    _mm256_storeu_si256, _mm256_sub_epi16,
 };
 
 /// A weight matrix whose rows are `N` lanes wide, stored as i16 or i8.
@@ -112,6 +112,53 @@ pub fn update_rows_from<const N: usize, W: WeightRows<N> + ?Sized>(
     update_rows(dst, rows, adds, subs);
 }
 
+/// Rows of one weight matrix to add to an accumulator and rows to subtract from it.
+pub struct RowChanges<'a, W: ?Sized> {
+    pub rows: &'a W,
+    pub adds: &'a [usize],
+    pub subs: &'a [usize],
+}
+
+impl<W: ?Sized> RowChanges<'_, W> {
+    fn are_in<const N: usize>(&self) -> bool
+    where
+        W: WeightRows<N>,
+    {
+        let count = self.rows.row_count();
+        self.adds.iter().chain(self.subs).all(|&row| row < count)
+    }
+}
+
+/// `dst = src` plus both matrices' added rows minus their subtracted ones, in one pass, so
+/// that sums of two matrices with different weight types share one accumulator.
+pub fn update_rows_from_both<const N: usize, A, B>(
+    src: &[i16; N],
+    dst: &mut [i16; N],
+    first: &RowChanges<A>,
+    second: &RowChanges<B>,
+) where
+    A: WeightRows<N> + ?Sized,
+    B: WeightRows<N> + ?Sized,
+{
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if N.is_multiple_of(TILE_LANES) && first.are_in() && second.are_in() {
+        for tile in (0..N).step_by(TILE_LANES) {
+            // SAFETY: AVX2 is enabled at compile time, every row is in range, and
+            // tile + TILE_LANES <= N keeps every access inside src, dst and each row.
+            unsafe {
+                let mut regs = load_tile(src.as_ptr(), tile);
+                apply_rows(&mut regs, tile, first.rows, first.adds, first.subs);
+                apply_rows(&mut regs, tile, second.rows, second.adds, second.subs);
+                store_tile(dst.as_mut_ptr(), tile, &regs);
+            }
+        }
+        return;
+    }
+    dst.copy_from_slice(src);
+    update_rows(dst, first.rows, first.adds, first.subs);
+    update_rows(dst, second.rows, second.adds, second.subs);
+}
+
 const TILE_REGS: usize = 8;
 const REG_LANES: usize = 16;
 const TILE_LANES: usize = TILE_REGS * REG_LANES;
@@ -133,35 +180,52 @@ unsafe fn update_rows_avx2<const N: usize, W: WeightRows<N> + ?Sized>(
         // tile is fully loaded before it is stored, so src == dst is fine; the caller
         // guarantees AVX2 and in-range rows.
         unsafe {
-            let regs = load_tile(src, tile, rows, adds, subs);
-            for (k, reg) in regs.iter().enumerate() {
-                _mm256_storeu_si256(dst.add(tile + k * REG_LANES).cast(), *reg);
-            }
+            let mut regs = load_tile(src, tile);
+            apply_rows(&mut regs, tile, rows, adds, subs);
+            store_tile(dst, tile, &regs);
         }
     }
 }
 
-/// The `TILE_LANES` lanes of `src` from `tile` on, plus rows `adds` minus rows `subs`.
+/// The `TILE_LANES` lanes of `src` from `tile` on.
 ///
 /// # Safety
-/// AVX2 must be available, every row must be < `rows.row_count()`, and `src` must point to
-/// at least `tile + TILE_LANES` lanes, as must every row.
+/// AVX2 must be available and `src` must point to at least `tile + TILE_LANES` lanes.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
-unsafe fn load_tile<const N: usize, W: WeightRows<N> + ?Sized>(
-    src: *const i16,
+unsafe fn load_tile(src: *const i16, tile: usize) -> [__m256i; TILE_REGS] {
+    // SAFETY: the caller guarantees AVX2 and that the tile lies inside src.
+    std::array::from_fn(|k| unsafe { _mm256_loadu_si256(src.add(tile + k * REG_LANES).cast()) })
+}
+
+/// # Safety
+/// AVX2 must be available and `dst` must point to at least `tile + TILE_LANES` lanes.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn store_tile(dst: *mut i16, tile: usize, regs: &[__m256i; TILE_REGS]) {
+    for (k, reg) in regs.iter().enumerate() {
+        // SAFETY: the caller guarantees AVX2 and that the tile lies inside dst.
+        unsafe { _mm256_storeu_si256(dst.add(tile + k * REG_LANES).cast(), *reg) };
+    }
+}
+
+/// Adds rows `adds` to and subtracts rows `subs` from the tile's lanes in `regs`.
+///
+/// # Safety
+/// AVX2 must be available, every row must be < `rows.row_count()`, and every row must hold
+/// at least `tile + TILE_LANES` lanes.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn apply_rows<const N: usize, W: WeightRows<N> + ?Sized>(
+    regs: &mut [__m256i; TILE_REGS],
     tile: usize,
     rows: &W,
     adds: &[usize],
     subs: &[usize],
-) -> [__m256i; TILE_REGS] {
-    // SAFETY: the caller guarantees AVX2, that the tile lies inside src and every row, and
-    // in-range rows for `load`.
+) {
+    // SAFETY: the caller guarantees AVX2, in-range rows, and that the tile lies inside
+    // every row, as `load` requires.
     unsafe {
-        let mut regs = [_mm256_setzero_si256(); TILE_REGS];
-        for (k, reg) in regs.iter_mut().enumerate() {
-            *reg = _mm256_loadu_si256(src.add(tile + k * REG_LANES).cast());
-        }
         for &row in adds {
             for (k, reg) in regs.iter_mut().enumerate() {
                 *reg = _mm256_add_epi16(*reg, rows.load(row, tile + k * REG_LANES));
@@ -172,7 +236,6 @@ unsafe fn load_tile<const N: usize, W: WeightRows<N> + ?Sized>(
                 *reg = _mm256_sub_epi16(*reg, rows.load(row, tile + k * REG_LANES));
             }
         }
-        regs
     }
 }
 
@@ -211,5 +274,33 @@ mod tests {
             WeightRows::<N>::apply_scalar(narrow.as_slice(), r, &mut stepwise, true);
         }
         assert_eq!(fused, stepwise);
+    }
+
+    #[test]
+    fn updating_from_two_matrices_matches_updating_from_each_in_turn() {
+        const N: usize = 256;
+        let wide: Vec<i16> = (0..N * 6)
+            .map(|i| ((i * 7919) % 65_536) as u16 as i16)
+            .collect();
+        let narrow: Vec<i8> = (0..N * 6).map(|i| ((i * 31) % 256) as u8 as i8).collect();
+        let start: [i16; N] = std::array::from_fn(|i| (i as i16).wrapping_mul(97));
+        let pieces = RowChanges {
+            rows: wide.as_slice(),
+            adds: &[0, 3],
+            subs: &[5],
+        };
+        let threats = RowChanges {
+            rows: narrow.as_slice(),
+            adds: &[1, 2, 4],
+            subs: &[0, 5],
+        };
+
+        let mut both = [0; N];
+        update_rows_from_both(&start, &mut both, &pieces, &threats);
+
+        let mut in_turn = start;
+        update_rows(&mut in_turn, pieces.rows, pieces.adds, pieces.subs);
+        update_rows(&mut in_turn, threats.rows, threats.adds, threats.subs);
+        assert_eq!(both, in_turn);
     }
 }

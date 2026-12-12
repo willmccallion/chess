@@ -1,14 +1,13 @@
-//! Accumulators for every position on the current line, updated lazily from the piece and
-//! threat changes each move records. A side's piece features depend on where its king is,
-//! so a king move that changes that side's view rebuilds its piece accumulator instead, from
-//! the last one that side had with the new view and the pieces that have moved since. Its
-//! threat features depend only on which half of the board its king is on, so crossing
-//! between the d and e files rebuilds its threat accumulator from every threat.
+//! Accumulators for every position on the current line, each summing a side's piece and
+//! threat inputs, updated lazily from the piece and threat changes each move records. A
+//! side's features depend on where its king is, so a king move that changes that side's view
+//! rebuilds its accumulator instead: its piece sum from the last one that side had with the
+//! new view and the pieces that have moved since, then every threat.
 
 use super::network::{Column, KING_BUCKET_LAYOUT, KING_BUCKETS, Network, PIECE_SQUARE_INPUTS};
 use crate::eval::full_threats::active_threat_features;
 use crate::eval::full_threats::delta::{self, ThreatDeltas, threat_feature_changes};
-use crate::eval::simd::{update_rows, update_rows_from};
+use crate::eval::simd::{RowChanges, update_rows, update_rows_from, update_rows_from_both};
 use crate::eval::{
     Change, FeatureChanges, MAX_PIECE_CHANGES, PieceChange, PositionView, record_piece_changes,
 };
@@ -60,10 +59,6 @@ impl KingView {
     /// This view's slot among the `VIEWS` a side can have.
     const fn index(self) -> usize {
         2 * (self.bucket_offset / PIECE_SQUARE_INPUTS) + self.file_flip % 2
-    }
-
-    const fn is_mirrored(self) -> bool {
-        self.file_flip != 0
     }
 }
 
@@ -122,31 +117,12 @@ fn king_views(perspective: Color, changes: &[PieceChange]) -> Option<(KingView, 
     ))
 }
 
-/// The two sums each side keeps, updated and rebuilt by their own rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    Pieces,
-    Threats,
-}
-
-const PARTS: usize = 2;
-
-/// Whether `perspective`'s sum of `part` cannot follow from the previous position's after
-/// a move that made `changes` and recorded `threats`.
-fn needs_rebuild(
-    part: Part,
-    perspective: Color,
-    changes: &[PieceChange],
-    threats: &ThreatDeltas,
-) -> bool {
-    let views = king_views(perspective, changes);
-    match part {
-        Part::Pieces => views.is_some_and(|(before, after)| before != after),
-        Part::Threats => {
-            threats.overflowed
-                || views.is_some_and(|(before, after)| before.is_mirrored() != after.is_mirrored())
-        }
-    }
+/// Whether `perspective`'s accumulator cannot follow from the previous position's after a
+/// move that made `changes` and recorded `threats`. Threats depend on the view only through
+/// its mirroring, so a change of view covers them too.
+fn needs_rebuild(perspective: Color, changes: &[PieceChange], threats: &ThreatDeltas) -> bool {
+    threats.overflowed
+        || king_views(perspective, changes).is_some_and(|(before, after)| before != after)
 }
 
 /// Every view a side can have: each king bucket, mirrored or not.
@@ -158,26 +134,10 @@ type Pair = [Column; 2];
 /// A FEN can hold more pieces than a game, but never more than one per square.
 const MAX_PIECES: usize = 64;
 
-/// `out = base` plus the added features' weights minus the removed ones', in one pass.
-fn accumulate<const N: usize>(
-    net: &Network,
-    base: &Column,
-    features: &FeatureChanges<N>,
-    out: &mut Column,
-) {
-    update_rows_from(
-        &base.0,
-        &mut out.0,
-        net.feature_weights(),
-        features.adds.as_slice(),
-        features.subs.as_slice(),
-    );
-}
-
-/// The accumulator one side last rebuilt with one view, and the pieces it summed.
+/// The piece sum one side last rebuilt with one view, and the pieces it summed.
 #[derive(Clone)]
 struct Rebuilt {
-    accumulator: Column,
+    piece_sums: Column,
     /// Each piece's squares, indexed by `Piece::index`.
     pieces: [Bitboard; 13],
 }
@@ -185,7 +145,7 @@ struct Rebuilt {
 impl Rebuilt {
     const fn empty(net: &Network) -> Self {
         Self {
-            accumulator: net.feature_bias,
+            piece_sums: net.feature_bias,
             pieces: [0; 13],
         }
     }
@@ -236,14 +196,12 @@ struct Ply {
     /// Which attacker-target pairs the move into this position made and broke.
     threat_changes: ThreatDeltas,
     accumulators: Pair,
-    threat_accumulators: Pair,
-    /// The view each piece accumulator was computed with.
+    /// The view each accumulator was computed with.
     views: [KingView; 2],
-    /// Indexed by part, then perspective.
-    computed: [[bool; 2]; PARTS],
-    /// Whether a side's sum of a part cannot be updated from the previous position's,
-    /// indexed like `computed`.
-    rebuilds: [[bool; 2]; PARTS],
+    /// Indexed by perspective.
+    computed: [bool; 2],
+    /// Whether a side's accumulator cannot be updated from the previous position's.
+    rebuilds: [bool; 2],
 }
 
 impl Ply {
@@ -252,18 +210,11 @@ impl Ply {
             changes: StackVec::default(),
             threat_changes: ThreatDeltas::default(),
             accumulators: [Column::ZERO; 2],
-            threat_accumulators: [Column::ZERO; 2],
             views: [KingView::new(Color::White, 0); 2],
-            computed: [[false; 2]; PARTS],
-            rebuilds: [[false; 2]; PARTS],
+            computed: [false; 2],
+            rebuilds: [false; 2],
         }
     }
-}
-
-/// A position's piece and threat sums, each indexed by perspective.
-pub struct Accumulators<'a> {
-    pub pieces: &'a Pair,
-    pub threats: &'a Pair,
 }
 
 pub struct AccumulatorStack {
@@ -307,7 +258,7 @@ impl AccumulatorStack {
     /// Forgets the line: the current position becomes an uncomputed root.
     pub fn reset(&mut self) {
         self.top = 0;
-        self.plies[0].computed = [[false; 2]; PARTS];
+        self.plies[0].computed = [false; 2];
     }
 
     /// Records `m`, about to be made in `before`.
@@ -317,14 +268,13 @@ impl AccumulatorStack {
             self.plies.push(Ply::new());
         }
         let ply = &mut self.plies[self.top];
-        ply.computed = [[false; 2]; PARTS];
+        ply.computed = [false; 2];
         ply.changes.clear();
         record_piece_changes(before, m, &mut ply.changes);
         delta::record_move(before, m, &mut ply.threat_changes);
         let (changes, threats) = (ply.changes.as_slice(), &ply.threat_changes);
-        ply.rebuilds = [Part::Pieces, Part::Threats].map(|part| {
-            [Color::White, Color::Black].map(|side| needs_rebuild(part, side, changes, threats))
-        });
+        ply.rebuilds =
+            [Color::White, Color::Black].map(|side| needs_rebuild(side, changes, threats));
     }
 
     /// Steps back a move. Past the first ply the stack recorded, as on a
@@ -338,68 +288,36 @@ impl AccumulatorStack {
         }
     }
 
-    /// Accumulators of the current position, which is `position`.
-    pub fn current(&mut self, net: &Network, position: PositionView) -> Accumulators<'_> {
+    /// Accumulators of the current position, which is `position`, indexed by perspective.
+    pub fn current(&mut self, net: &Network, position: PositionView) -> &Pair {
         for perspective in [Color::White, Color::Black] {
-            match self.update_base(Part::Pieces, perspective) {
-                Some(base) => self.update_from(net, base, perspective),
+            match self.update_base(perspective) {
+                Some(base) => self.update_from(net, base, position, perspective),
                 None => self.rebuild_top(net, position, perspective),
             }
-            match self.update_base(Part::Threats, perspective) {
-                Some(base) => self.update_threats_from(net, base, position, perspective),
-                None => self.rebuild_threats(net, position, perspective),
-            }
         }
-        let ply = &self.plies[self.top];
-        Accumulators {
-            pieces: &ply.accumulators,
-            threats: &ply.threat_accumulators,
-        }
+        &self.plies[self.top].accumulators
     }
 
-    /// The latest ply whose `perspective` sum of `part` is computed, if every move since
-    /// can be applied to it as an update.
-    fn update_base(&self, part: Part, perspective: Color) -> Option<usize> {
-        let (part, side) = (part as usize, perspective as usize);
+    /// The latest ply whose `perspective` accumulator is computed, if every move since can
+    /// be applied to it as an update.
+    fn update_base(&self, perspective: Color) -> Option<usize> {
+        let side = perspective as usize;
         for index in (0..=self.top).rev() {
             let ply = &self.plies[index];
-            if ply.computed[part][side] {
+            if ply.computed[side] {
                 return Some(index);
             }
-            if ply.rebuilds[part][side] {
+            if ply.rebuilds[side] {
                 return None;
             }
         }
         None
     }
 
-    fn update_from(&mut self, net: &Network, base: usize, perspective: Color) {
-        let side = perspective as usize;
-        for index in base + 1..=self.top {
-            let (before, after) = self.plies.split_at_mut(index);
-            let parent = &before[index - 1];
-            let ply = &mut after[0];
-            let view = parent.views[side];
-            let mut features = FeatureChanges::<MAX_PIECE_CHANGES>::default();
-            for change in ply.changes.as_slice() {
-                if let Some(feature) = piece_feature(perspective, view, change.piece, change.sq) {
-                    features.push(feature, change.action);
-                }
-            }
-            accumulate(
-                net,
-                &parent.accumulators[side],
-                &features,
-                &mut ply.accumulators[side],
-            );
-            ply.views[side] = view;
-            ply.computed[Part::Pieces as usize][side] = true;
-        }
-    }
-
-    /// Applies each move's threat changes since `base`. The king stayed on its half of the
-    /// board, so the current position's king orients every one of them.
-    fn update_threats_from(
+    /// Applies each move's piece and threat changes since `base`. The view stayed the same,
+    /// so the current position's king orients every threat change.
+    fn update_from(
         &mut self,
         net: &Network,
         base: usize,
@@ -408,54 +326,63 @@ impl AccumulatorStack {
     ) {
         let side = perspective as usize;
         let king_square = position.king_square(perspective);
-        let mut features = FeatureChanges::default();
+        let mut threats = FeatureChanges::default();
         for index in base + 1..=self.top {
             let (before, after) = self.plies.split_at_mut(index);
             let (parent, ply) = (&before[index - 1], &mut after[0]);
-            threat_feature_changes(&ply.threat_changes, perspective, king_square, &mut features);
-            update_rows_from(
-                &parent.threat_accumulators[side].0,
-                &mut ply.threat_accumulators[side].0,
-                net.threat_weights(),
-                features.adds.as_slice(),
-                features.subs.as_slice(),
+            let view = parent.views[side];
+            let mut pieces = FeatureChanges::<MAX_PIECE_CHANGES>::default();
+            for change in ply.changes.as_slice() {
+                if let Some(feature) = piece_feature(perspective, view, change.piece, change.sq) {
+                    pieces.push(feature, change.action);
+                }
+            }
+            threat_feature_changes(&ply.threat_changes, perspective, king_square, &mut threats);
+            update_rows_from_both(
+                &parent.accumulators[side].0,
+                &mut ply.accumulators[side].0,
+                &RowChanges {
+                    rows: net.feature_weights(),
+                    adds: pieces.adds.as_slice(),
+                    subs: pieces.subs.as_slice(),
+                },
+                &RowChanges {
+                    rows: net.threat_weights(),
+                    adds: threats.adds.as_slice(),
+                    subs: threats.subs.as_slice(),
+                },
             );
-            ply.computed[Part::Threats as usize][side] = true;
+            ply.views[side] = view;
+            ply.computed[side] = true;
         }
     }
 
-    fn rebuild_threats(&mut self, net: &Network, position: PositionView, perspective: Color) {
-        let side = perspective as usize;
-        self.threat_features.clear();
-        active_threat_features(position, perspective, &mut self.threat_features);
-        let ply = &mut self.plies[self.top];
-        let sums = &mut ply.threat_accumulators[side];
-        *sums = Column::ZERO;
-        update_rows(
-            &mut sums.0,
-            net.threat_weights(),
-            &self.threat_features,
-            &[],
-        );
-        ply.computed[Part::Threats as usize][side] = true;
-    }
-
+    /// Brings the piece sum last rebuilt with the current view up to `position`, then adds
+    /// every threat to it.
     fn rebuild_top(&mut self, net: &Network, position: PositionView, perspective: Color) {
         let side = perspective as usize;
         let view = KingView::of(position, perspective);
         let rebuilt =
             self.rebuilt[side * VIEWS + view.index()].get_or_insert_with(|| Rebuilt::empty(net));
         let features = rebuilt.changes_to(position, perspective, view);
-        let ply = &mut self.plies[self.top];
-        accumulate(
-            net,
-            &rebuilt.accumulator,
-            &features,
-            &mut ply.accumulators[side],
+        update_rows(
+            &mut rebuilt.piece_sums.0,
+            net.feature_weights(),
+            features.adds.as_slice(),
+            features.subs.as_slice(),
         );
-        rebuilt.accumulator = ply.accumulators[side];
         rebuilt.pieces = *position.piece_bb;
+        self.threat_features.clear();
+        active_threat_features(position, perspective, &mut self.threat_features);
+        let ply = &mut self.plies[self.top];
+        update_rows_from(
+            &rebuilt.piece_sums.0,
+            &mut ply.accumulators[side].0,
+            net.threat_weights(),
+            &self.threat_features,
+            &[],
+        );
         ply.views[side] = view;
-        ply.computed[Part::Pieces as usize][side] = true;
+        ply.computed[side] = true;
     }
 }
