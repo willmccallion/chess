@@ -141,14 +141,6 @@ impl OutputBucket {
     }
 }
 
-/// One side's input to the output layer: the sums of its piece inputs and of its threat
-/// inputs.
-#[derive(Clone, Copy)]
-pub struct Perspective<'a> {
-    pub pieces: &'a Column,
-    pub threats: &'a Column,
-}
-
 /// One piece-count band's layers after the accumulators.
 struct LayerStack {
     /// First-layer weights in the layout `sparse_affine_16` reads.
@@ -385,8 +377,8 @@ impl Network {
         &self.threat_weights
     }
 
-    /// Centipawns for the side to move, from its perspective and the other side's.
-    pub fn output(&self, us: Perspective, them: Perspective, bucket: OutputBucket) -> Centipawns {
+    /// Centipawns for the side to move, from its accumulator and the other side's.
+    pub fn output(&self, us: &Column, them: &Column, bucket: OutputBucket) -> Centipawns {
         let mut activations = Activations([0; L1_INPUTS]);
         let (ours, theirs) = activations.0.split_at_mut(PAIRS);
         Self::activate(us, ours);
@@ -396,14 +388,13 @@ impl Network {
         Centipawns::new(cp.clamp(-MAX_EVAL_CP, MAX_EVAL_CP))
     }
 
-    /// One perspective's 8-bit activations: its piece and threat sums added, clipped, and
-    /// each of the first half's values multiplied by its twin in the second.
-    fn activate(side: Perspective, out: &mut [u8]) {
-        let (pieces, threats) = (&side.pieces.0, &side.threats.0);
+    /// One perspective's 8-bit activations: its accumulator clipped, and each of the first
+    /// half's values multiplied by its twin in the second.
+    fn activate(side: &Column, out: &mut [u8]) {
         pairwise_clipped_product(
-            &pieces[..PAIRS],
-            &pieces[PAIRS..],
-            Some((&threats[..PAIRS], &threats[PAIRS..])),
+            &side.0[..PAIRS],
+            &side.0[PAIRS..],
+            None,
             QA,
             PairwiseRounding::Nearest,
             out,
@@ -616,11 +607,7 @@ pub(super) mod tests {
         let them = Column(std::array::from_fn(|i| ((i * 53) % 330) as i16 - 40));
 
         for bucket in [0, 5] {
-            let cp = net.output(
-                without_threats(&us),
-                without_threats(&them),
-                OutputBucket(bucket),
-            );
+            let cp = net.output(&us, &them, OutputBucket(bucket));
 
             let expected = float_output(&us, &them, &stacks[bucket]) * EVAL_SCALE as f32;
             let gap = (cp.get() as f32 - expected).abs();
@@ -629,33 +616,6 @@ pub(super) mod tests {
                 "bucket {bucket}: engine {cp:?}, float {expected}"
             );
         }
-    }
-
-    #[test]
-    fn threat_sums_are_added_to_piece_sums_before_clipping() {
-        let stacks: Vec<StackWeights> = (0..OUTPUT_BUCKETS).map(varied_stack).collect();
-        let net = Network::from_bytes(&net_bytes(FirstLayer::ZERO, |b| stacks[b].clone())).unwrap();
-        let pieces = Column(std::array::from_fn(|i| ((i * 97) % 400) as i16 - 60));
-        let threats = Column(std::array::from_fn(|i| ((i * 31) % 300) as i16 - 150));
-        let summed = Column(std::array::from_fn(|i| pieces.0[i] + threats.0[i]));
-        let them = Column(std::array::from_fn(|i| ((i * 53) % 330) as i16 - 40));
-        let bucket = OutputBucket(3);
-
-        let split = net.output(
-            Perspective {
-                pieces: &pieces,
-                threats: &threats,
-            },
-            without_threats(&them),
-            bucket,
-        );
-
-        let whole = net.output(without_threats(&summed), without_threats(&them), bucket);
-        assert_eq!(split, whole);
-        assert_ne!(
-            split,
-            net.output(without_threats(&pieces), without_threats(&them), bucket)
-        );
     }
 
     #[test]
@@ -669,24 +629,13 @@ pub(super) mod tests {
 
         let outputs: Vec<i32> = (0..OUTPUT_BUCKETS)
             .map(|b| {
-                net.output(
-                    without_threats(&Column::ZERO),
-                    without_threats(&Column::ZERO),
-                    OutputBucket(b),
-                )
-                .get()
+                net.output(&Column::ZERO, &Column::ZERO, OutputBucket(b))
+                    .get()
             })
             .collect();
 
         let expected: Vec<i32> = (0..OUTPUT_BUCKETS).map(|b| b as i32 * EVAL_SCALE).collect();
         assert_eq!(outputs, expected);
-    }
-
-    pub const fn without_threats(pieces: &Column) -> Perspective<'_> {
-        Perspective {
-            pieces,
-            threats: &Column::ZERO,
-        }
     }
 
     #[test]

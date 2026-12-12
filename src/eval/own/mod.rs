@@ -1,7 +1,7 @@
 //! Our own network, trained with bullet and loaded from a file at runtime.
 //!
-//! King-bucketed piece inputs and attacker-target threat inputs are summed into two
-//! accumulators per perspective, multiplied pairwise and fed through a stack of small layers
+//! King-bucketed piece inputs and attacker-target threat inputs are summed into one
+//! accumulator per perspective, multiplied pairwise and fed through a stack of small layers
 //! chosen by piece count.
 
 mod accumulator;
@@ -12,7 +12,7 @@ pub use accumulator::{AccumulatorStack, active_features};
 pub use network::{
     EVAL_SCALE, HIDDEN, KING_BUCKET_LAYOUT, KING_BUCKETS, L1, L1_INPUTS, L2, MAX_ACTIVE_THREATS,
     NetLoadError, Network, OUTPUT_BUCKETS, OutputBucket, PAIRS, PIECE_INPUTS, PIECE_SQUARE_INPUTS,
-    Perspective, Q_L1, QA, THREAT_INPUTS,
+    Q_L1, QA, THREAT_INPUTS,
 };
 pub use validation::{WdlShare, position_loss};
 
@@ -61,10 +61,7 @@ impl Evaluator for Network {
     fn evaluate(&self, state: &mut AccumulatorStack, position: PositionView) -> Centipawns {
         let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
         let sums = state.current(self, position);
-        let side = |color: Color| Perspective {
-            pieces: &sums.pieces[color as usize],
-            threats: &sums.threats[color as usize],
-        };
+        let side = |color: Color| &sums[color as usize];
         self.output(side(position.turn), side(position.turn.other()), bucket)
     }
 }
@@ -335,28 +332,15 @@ mod tests {
 
         let cp = refreshed_eval(&net, &crowded);
 
-        let sums = [Color::White, Color::Black].map(|perspective| {
+        let [white, black] = [Color::White, Color::Black].map(|perspective| {
             let pieces: Vec<usize> = active_features(position, perspective).collect();
             let mut threats = Vec::new();
             active_threat_features(position, perspective, &mut threats);
-            (
-                wrapping_sum(&net.feature_bias, net.feature_weights(), &pieces),
-                wrapping_sum(&Column::ZERO, net.threat_weights(), &threats),
-            )
+            let piece_sums = wrapping_sum(&net.feature_bias, net.feature_weights(), &pieces);
+            wrapping_sum(&piece_sums, net.threat_weights(), &threats)
         });
-        let [(white_pieces, white_threats), (black_pieces, black_threats)] = &sums;
         let bucket = OutputBucket::for_pieces(position.occupied.count_ones());
-        let expected = net.output(
-            Perspective {
-                pieces: white_pieces,
-                threats: white_threats,
-            },
-            Perspective {
-                pieces: black_pieces,
-                threats: black_threats,
-            },
-            bucket,
-        );
+        let expected = net.output(&white, &black, bucket);
         assert_eq!(cp, expected);
     }
 
