@@ -24,6 +24,8 @@ pub type Network = ValueTrainer<AdamWOptimiser, PiecesAndThreats, MaterialCount<
 const INPUT_WEIGHT_LIMIT: f32 = 0.95;
 /// Clipping for the threat weights, so that they quantise into an i8 without its -128.
 const THREAT_WEIGHT_LIMIT: f32 = 127.0 / QA as f32;
+/// Clipping for the first hidden layer's weights, so that they quantise into an i8.
+const L1_WEIGHT_LIMIT: f32 = 127.0 / Q_L1 as f32;
 /// Roughly how many inputs a position activates: one per piece and twenty or so threats.
 const ACTIVE_INPUTS: usize = 52;
 
@@ -58,6 +60,14 @@ pub fn network() -> Network {
             SavedFormat::id("l0t").round().quantise::<i8>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
             SavedFormat::id("l1w")
+                // A no-op for weights trained with the clip, but checkpoints from before it
+                // can hold a few beyond.
+                .transform(|_, weights| {
+                    weights
+                        .iter()
+                        .map(|w| w.clamp(-L1_WEIGHT_LIMIT, L1_WEIGHT_LIMIT))
+                        .collect()
+                })
                 .transpose()
                 .round()
                 .quantise::<i8>(Q_L1),
@@ -114,6 +124,9 @@ pub fn network() -> Network {
         .optimiser
         .set_params_for_weight("l0t", clipped_to(THREAT_WEIGHT_LIMIT));
     network
+        .optimiser
+        .set_params_for_weight("l1w", clipped_to(L1_WEIGHT_LIMIT));
+    network
 }
 
 #[cfg(test)]
@@ -133,6 +146,13 @@ mod tests {
         for (i, &weight) in folded.iter().enumerate() {
             assert_eq!(weight, 1.0 + factoriser[i % factoriser.len()]);
         }
+    }
+
+    #[test]
+    fn first_hidden_layer_weights_at_the_clip_quantise_within_an_i8() {
+        let quantised = (L1_WEIGHT_LIMIT * f32::from(Q_L1)).round();
+
+        assert_eq!(quantised, 127.0);
     }
 
     #[test]
