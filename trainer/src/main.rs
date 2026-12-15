@@ -70,12 +70,63 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     threads: usize,
     /// Start from the weights of this checkpoint directory, with a fresh optimiser
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume")]
     from: Option<String>,
+    /// Continue a run from this checkpoint directory (named <net-id>-<superbatch>): its
+    /// weights and optimiser state, at the superbatch after it in the same schedule
+    #[arg(long)]
+    resume: Option<String>,
     /// Score units per unit of the logistic that turns a score into an expected result,
     /// for data scored on another scale than the format's usual one (`binpack_stats` fits it)
     #[arg(long)]
     score_scale: Option<f32>,
+}
+
+/// The files bullet writes for an AdamW optimiser's state.
+const OPTIMISER_STATE_FILES: [&str; 3] = ["weights.bin", "momentum.bin", "velocity.bin"];
+
+/// Fails with the path if any file can't be opened; bullet unwraps its own opens of them.
+fn ensure_readable(paths: &[impl AsRef<str>]) -> Result<(), String> {
+    for path in paths {
+        let path = path.as_ref();
+        File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The superbatch a checkpoint was saved after, from its directory name, <net-id>-<superbatch>.
+fn checkpoint_superbatch(checkpoint: &str) -> Result<usize, String> {
+    let name = checkpoint
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    name.rsplit_once('-')
+        .and_then(|(_, superbatch)| superbatch.parse().ok())
+        .filter(|&superbatch| superbatch > 0)
+        .ok_or_else(|| format!("{checkpoint} is not named <net-id>-<superbatch>"))
+}
+
+/// Loads a checkpoint's weights and optimiser state into `trainer` and returns the
+/// superbatch to carry on from, which must lie within a run of `superbatches`.
+fn resume(
+    trainer: &mut chess_trainer::Network,
+    checkpoint: &str,
+    superbatches: usize,
+) -> Result<usize, String> {
+    let finished = checkpoint_superbatch(checkpoint)?;
+    if finished >= superbatches {
+        return Err(format!(
+            "{checkpoint} already finished superbatch {finished} of {superbatches}"
+        ));
+    }
+    let state = format!("{checkpoint}/optimiser_state");
+    ensure_readable(&OPTIMISER_STATE_FILES.map(|file| format!("{state}/{file}")))?;
+    trainer
+        .optimiser
+        .load_from_checkpoint(&state)
+        .map_err(|e| format!("loading {state}: {e:?}"))?;
+    Ok(finished + 1)
 }
 
 fn main() -> Result<(), String> {
@@ -92,13 +143,16 @@ fn main() -> Result<(), String> {
     let mut trainer = chess_trainer::network();
     if let Some(checkpoint) = &args.from {
         let weights = format!("{checkpoint}/optimiser_state/weights.bin");
-        // bullet unwraps its own open of this file, so report a bad path here.
-        File::open(&weights).map_err(|e| format!("{weights}: {e}"))?;
+        ensure_readable(&[&weights])?;
         trainer
             .optimiser
             .load_weights_from_file(&weights)
             .map_err(|e| format!("loading {weights}: {e:?}"))?;
     }
+    let start_superbatch = match &args.resume {
+        Some(checkpoint) => resume(&mut trainer, checkpoint, args.superbatches)?,
+        None => 1,
+    };
 
     let schedule = TrainingSchedule {
         net_id: args.net_id,
@@ -106,7 +160,7 @@ fn main() -> Result<(), String> {
         steps: TrainingSteps {
             batch_size: BATCH_SIZE,
             batches_per_superbatch: BATCHES_PER_SUPERBATCH,
-            start_superbatch: 1,
+            start_superbatch,
             end_superbatch: args.superbatches,
         },
         wdl_scheduler: wdl::ConstantWDL { value: args.wdl },
@@ -142,4 +196,23 @@ fn main() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checkpoint_superbatch;
+
+    #[test]
+    fn superbatch_is_read_from_the_checkpoint_directory_name() {
+        assert_eq!(checkpoint_superbatch("checkpoints/all-kb16-100"), Ok(100));
+        assert_eq!(checkpoint_superbatch("/abs/thr11m-kb16-40/"), Ok(40));
+    }
+
+    #[test]
+    fn checkpoint_names_without_a_superbatch_are_rejected() {
+        assert!(checkpoint_superbatch("checkpoints/all-kb16-200-q128").is_err());
+        assert!(checkpoint_superbatch("checkpoints/nodash").is_err());
+        assert!(checkpoint_superbatch("checkpoints/net-0").is_err());
+        assert!(checkpoint_superbatch("").is_err());
+    }
 }
