@@ -5,6 +5,7 @@
 use chess::datagen::parse_training_line;
 use chess::eval::Evaluator;
 use chess::eval::own::{EVAL_SCALE, Network};
+use chess_trainer::Loss;
 use clap::Parser;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -44,7 +45,7 @@ fn main() {
     let quantised = Path::new(&args.checkpoint).join("quantised.bin");
     let engine = Network::load(&quantised)
         .unwrap_or_else(|e| fail(&format!("{}: {e}", quantised.display())));
-    let mut float = chess_trainer::network();
+    let mut float = chess_trainer::network(Loss::Squared);
     float.load_from_checkpoint(&args.checkpoint);
 
     let comparisons = compare(&args, &engine, &mut float);
