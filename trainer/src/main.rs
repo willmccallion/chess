@@ -59,6 +59,10 @@ struct Args {
     /// Share of each target taken from the game result rather than the search score
     #[arg(long, default_value_t = WdlShare::DEFAULT.get())]
     wdl: f32,
+    /// Move the game result's share in a straight line from --wdl at the first superbatch
+    /// to this at the last; without it the share stays at --wdl
+    #[arg(long)]
+    wdl_end: Option<f32>,
     /// How each position's miss is scored
     #[arg(long, value_enum, default_value_t = Loss::Squared)]
     loss: Loss,
@@ -84,6 +88,14 @@ struct Args {
     /// for data scored on another scale than the format's usual one (`binpack_stats` fits it)
     #[arg(long)]
     score_scale: Option<f32>,
+}
+
+/// The game result's share of each target over the run, constant unless --wdl-end is given.
+fn wdl_schedule(args: &Args) -> wdl::LinearWDL {
+    wdl::LinearWDL {
+        start: args.wdl,
+        end: args.wdl_end.unwrap_or(args.wdl),
+    }
 }
 
 /// The files bullet writes for an AdamW optimiser's state.
@@ -158,6 +170,7 @@ fn main() -> Result<(), String> {
         None => 1,
     };
 
+    let wdl_scheduler = wdl_schedule(&args);
     let schedule = TrainingSchedule {
         net_id: args.net_id,
         eval_scale: args.score_scale.unwrap_or_else(|| format.score_scale()),
@@ -167,7 +180,7 @@ fn main() -> Result<(), String> {
             start_superbatch,
             end_superbatch: args.superbatches,
         },
-        wdl_scheduler: wdl::ConstantWDL { value: args.wdl },
+        wdl_scheduler,
         lr_scheduler: lr::CosineDecayLR {
             initial_lr: args.lr,
             final_lr: args.lr * FINAL_LR_FRACTION,
@@ -204,7 +217,8 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Loss, checkpoint_superbatch};
+    use super::{Args, Loss, checkpoint_superbatch, wdl_schedule};
+    use bullet::trainer::schedule::wdl::WdlScheduler;
     use clap::Parser;
 
     fn parse(extra: &[&str]) -> Args {
@@ -220,6 +234,23 @@ mod tests {
     #[test]
     fn the_power_loss_is_chosen_by_name() {
         assert_eq!(parse(&["--loss", "power-2.5"]).loss, Loss::Power2_5);
+    }
+
+    #[test]
+    fn the_result_share_stays_put_without_an_end() {
+        let schedule = wdl_schedule(&parse(&["--wdl", "0.15"]));
+
+        assert_eq!(schedule.blend(0, 1, 60), 0.15);
+        assert_eq!(schedule.blend(0, 60, 60), 0.15);
+    }
+
+    #[test]
+    fn the_result_share_moves_from_start_to_end_over_the_run() {
+        let schedule = wdl_schedule(&parse(&["--wdl", "0.0", "--wdl-end", "0.3"]));
+
+        assert_eq!(schedule.blend(0, 1, 61), 0.0);
+        assert!((schedule.blend(0, 31, 61) - 0.15).abs() < 1e-6);
+        assert!((schedule.blend(0, 61, 61) - 0.3).abs() < 1e-6);
     }
 
     #[test]
