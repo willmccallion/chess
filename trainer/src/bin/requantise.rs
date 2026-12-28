@@ -1,6 +1,7 @@
 //! Writes a checkpoint's quantised network again, for when the engine's quantisation
 //! changes but the trained weights need not.
 
+use chess_trainer::Loss;
 use clap::Parser;
 
 #[derive(Parser)]
@@ -14,7 +15,7 @@ struct Args {
 
 fn main() -> Result<(), String> {
     let args = Args::parse();
-    let mut net = chess_trainer::network();
+    let mut net = chess_trainer::network(Loss::Squared);
     net.load_from_checkpoint(&args.checkpoint);
     net.save_quantised(&args.out)
         .map_err(|e| format!("{}: {e}", args.out))

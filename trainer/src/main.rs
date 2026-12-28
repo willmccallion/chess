@@ -5,6 +5,7 @@ use bullet::trainer::schedule::{TrainingSchedule, TrainingSteps, lr, wdl};
 use bullet::trainer::settings::LocalSettings;
 use bullet::value::loader::{DirectSequentialDataLoader, SfBinpackLoader};
 use chess::eval::own::{EVAL_SCALE, WdlShare};
+use chess_trainer::Loss;
 use chess_trainer::binpack::{self, is_quiet_training_position};
 use clap::Parser;
 use std::fs::File;
@@ -58,6 +59,9 @@ struct Args {
     /// Share of each target taken from the game result rather than the search score
     #[arg(long, default_value_t = WdlShare::DEFAULT.get())]
     wdl: f32,
+    /// How each position's miss is scored
+    #[arg(long, value_enum, default_value_t = Loss::Squared)]
+    loss: Loss,
     /// Starting learning rate, decayed along a cosine to a small fraction of it
     #[arg(long, default_value_t = 0.002)]
     lr: f32,
@@ -140,7 +144,7 @@ fn main() -> Result<(), String> {
         ));
     }
 
-    let mut trainer = chess_trainer::network();
+    let mut trainer = chess_trainer::network(args.loss);
     if let Some(checkpoint) = &args.from {
         let weights = format!("{checkpoint}/optimiser_state/weights.bin");
         ensure_readable(&[&weights])?;
@@ -200,7 +204,23 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::checkpoint_superbatch;
+    use super::{Args, Loss, checkpoint_superbatch};
+    use clap::Parser;
+
+    fn parse(extra: &[&str]) -> Args {
+        let required = ["chess-trainer", "data.binpack", "--net-id", "net"];
+        Args::try_parse_from(required.iter().chain(extra)).unwrap()
+    }
+
+    #[test]
+    fn training_uses_the_squared_loss_unless_told_otherwise() {
+        assert_eq!(parse(&[]).loss, Loss::Squared);
+    }
+
+    #[test]
+    fn the_power_loss_is_chosen_by_name() {
+        assert_eq!(parse(&["--loss", "power-2.5"]).loss, Loss::Power2_5);
+    }
 
     #[test]
     fn superbatch_is_read_from_the_checkpoint_directory_name() {
