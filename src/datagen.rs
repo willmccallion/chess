@@ -4,6 +4,7 @@
 //! search score in centipawns and the game result (1.0, 0.5 or 0.0) both from
 //! White's side: the text format bullet converts to its data.
 
+use crate::adjudication::{AdjudicationRules, Adjudicator};
 use crate::board::Board;
 use crate::board::fen::FenError;
 use crate::game_runner::{GameResult, position_outcome};
@@ -12,7 +13,7 @@ use crate::search::{
 };
 use crate::search_params::SearchParams;
 use crate::tt::SharedTransTable;
-use crate::types::{Centipawns, Color, Move, MoveList};
+use crate::types::{Centipawns, Move, MoveList};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::fmt;
@@ -31,11 +32,14 @@ const MAX_OPENING_SCORE: Centipawns = Centipawns::new(500);
 /// Positions scored beyond this are not kept; mate scores never are.
 const MAX_KEPT_SCORE: Centipawns = Centipawns::new(3000);
 const MAX_GAME_PLIES: usize = 400;
-const WIN_SCORE: Centipawns = Centipawns::new(2000);
-const WIN_PLIES: usize = 4;
-const DRAW_SCORE: Centipawns = Centipawns::new(10);
-const DRAW_PLIES: usize = 8;
-const DRAW_MIN_PLY: usize = 60;
+/// Strict, so that a result is only taken from the scores once a game is truly settled.
+const ADJUDICATION: AdjudicationRules = AdjudicationRules {
+    win_score: Centipawns::new(2000),
+    win_plies: 4,
+    draw_score: Centipawns::new(10),
+    draw_plies: 8,
+    draw_min_ply: 60,
+};
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The chance that each position eligible for training is written, so a game contributes
@@ -259,64 +263,6 @@ pub fn parse_training_line(line: &str) -> Result<TrainingPosition, TrainingLineE
     })
 }
 
-/// The engine's verdict on a position, from White's side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Centipawns(Centipawns),
-    /// White mates (true) or is mated (false).
-    Mate(bool),
-}
-
-impl Verdict {
-    fn from_search(score: Score, turn: Color) -> Self {
-        let sign = if turn == Color::White { 1 } else { -1 };
-        match score {
-            Score::Centipawns(cp) => Self::Centipawns(cp * sign),
-            Score::MateIn(moves) => Self::Mate((moves > 0) == (turn == Color::White)),
-        }
-    }
-}
-
-/// Ends games whose outcome is no longer in doubt.
-#[derive(Default)]
-struct Adjudicator {
-    winning_streak: usize,
-    winning_side: Option<bool>,
-    quiet_streak: usize,
-}
-
-impl Adjudicator {
-    /// Records the verdict at `ply`; returns a result once the game can be called.
-    fn observe(&mut self, verdict: Verdict, ply: usize) -> Option<GameResult> {
-        let leader = match verdict {
-            Verdict::Mate(white_wins) => Some(white_wins),
-            Verdict::Centipawns(cp) if cp.abs() >= WIN_SCORE => Some(cp > Centipawns::ZERO),
-            Verdict::Centipawns(_) => None,
-        };
-        if leader.is_some() && leader == self.winning_side {
-            self.winning_streak += 1;
-        } else {
-            self.winning_streak = usize::from(leader.is_some());
-        }
-        self.winning_side = leader;
-        if self.winning_streak >= WIN_PLIES {
-            return Some(if leader == Some(true) {
-                GameResult::WhiteWin
-            } else {
-                GameResult::BlackWin
-            });
-        }
-
-        let quiet = matches!(verdict, Verdict::Centipawns(cp) if cp.abs() <= DRAW_SCORE);
-        self.quiet_streak = if quiet && ply >= DRAW_MIN_PLY {
-            self.quiet_streak + 1
-        } else {
-            0
-        };
-        (self.quiet_streak >= DRAW_PLIES).then_some(GameResult::Draw)
-    }
-}
-
 fn random_opening(rng: &mut StdRng, mut board: Board, plies: usize) -> Option<Board> {
     for _ in 0..plies {
         let mut moves = MoveList::new();
@@ -362,16 +308,15 @@ fn play_training_game(
     }
 
     let mut positions = Vec::new();
-    let mut adjudicator = Adjudicator::default();
+    let mut adjudicator = Adjudicator::new(ADJUDICATION);
     for ply in 0..MAX_GAME_PLIES {
         if let Some((result, _)) = position_outcome(&board) {
             return Some(GameRecord { positions, result });
         }
         let (best, score) = think(&board, tt, threads, config.nodes)?;
-        let verdict = Verdict::from_search(score, board.turn());
         // A best move that changes material teaches the network little about
         // quiet play.
-        if let Verdict::Centipawns(cp) = verdict
+        if let Score::Centipawns(cp) = score.for_white(board.turn())
             && cp.abs() <= MAX_KEPT_SCORE
             && best.is_quiet()
             && !board.in_check()
@@ -379,7 +324,7 @@ fn play_training_game(
         {
             positions.push((board.to_fen(), cp));
         }
-        if let Some(result) = adjudicator.observe(verdict, ply) {
+        if let Some(result) = adjudicator.observe(score, board.turn(), ply) {
             return Some(GameRecord { positions, result });
         }
         board.make_move(best);
@@ -428,59 +373,6 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_lasting_big_advantage_wins_and_a_brief_one_does_not() {
-        let mut lasting = Adjudicator::default();
-        let mut brief = Adjudicator::default();
-        let big = Verdict::Centipawns(Centipawns::new(-2500));
-
-        let lasting_results: Vec<_> = (0..WIN_PLIES)
-            .map(|ply| lasting.observe(big, ply))
-            .collect();
-        brief.observe(big, 0);
-        brief.observe(big, 1);
-        let after_recovery = brief.observe(Verdict::Centipawns(Centipawns::new(50)), 2);
-
-        assert_eq!(lasting_results.last(), Some(&Some(GameResult::BlackWin)));
-        assert!(lasting_results[..WIN_PLIES - 1].iter().all(Option::is_none));
-        assert_eq!(after_recovery, None);
-    }
-
-    #[test]
-    fn level_endgames_are_drawn_only_after_the_opening_phase() {
-        let mut early = Adjudicator::default();
-        let mut late = Adjudicator::default();
-        let level = Verdict::Centipawns(Centipawns::new(3));
-
-        let early_result = (0..DRAW_PLIES)
-            .map(|ply| early.observe(level, ply))
-            .last()
-            .flatten();
-        let late_result = (0..DRAW_PLIES)
-            .map(|ply| late.observe(level, DRAW_MIN_PLY + ply))
-            .last()
-            .flatten();
-
-        assert_eq!(early_result, None);
-        assert_eq!(late_result, Some(GameResult::Draw));
-    }
-
-    #[test]
-    fn mate_scores_are_turned_into_whites_point_of_view() {
-        assert_eq!(
-            Verdict::from_search(Score::MateIn(2), Color::Black),
-            Verdict::Mate(false)
-        );
-        assert_eq!(
-            Verdict::from_search(Score::MateIn(-2), Color::Black),
-            Verdict::Mate(true)
-        );
-        assert_eq!(
-            Verdict::from_search(Score::Centipawns(Centipawns::new(40)), Color::Black),
-            Verdict::Centipawns(Centipawns::new(-40))
-        );
-    }
 
     #[test]
     fn generated_games_write_parseable_lines_for_bullet() {
