@@ -1,3 +1,4 @@
+pub mod adjudication;
 pub mod analysis;
 pub mod bench;
 pub mod board;
