@@ -1,9 +1,21 @@
+use crate::adjudication::{AdjudicationRules, Adjudicator};
 use crate::board::Board;
 use crate::time::Millis;
-use crate::types::{Color, MoveList, START_FEN};
+use crate::types::{Centipawns, Color, MoveList, START_FEN};
 use crate::uci_client::UciEngine;
 use crate::uci_io::parse_uci_move;
 use std::time::Instant;
+
+/// When engine matches stop playing a settled game: both engines see one side 1000 cp
+/// ahead or mating for three moves each, or both see it level for eight moves each from
+/// move 34 on.
+const MATCH_ADJUDICATION: AdjudicationRules = AdjudicationRules {
+    win_score: Centipawns::new(1000),
+    win_plies: 6,
+    draw_score: Centipawns::new(10),
+    draw_plies: 16,
+    draw_min_ply: 68,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameResult {
@@ -40,6 +52,8 @@ pub enum GameEndReason {
     IllegalMove,
     EngineCrash,
     FlagFall,
+    /// Both engines' scores showed the result was settled.
+    Adjudication,
 }
 
 /// How a game or puzzle went for one side.
@@ -173,6 +187,7 @@ impl std::fmt::Display for GameEndReason {
             Self::IllegalMove => write!(f, "illegal move"),
             Self::EngineCrash => write!(f, "engine crash"),
             Self::FlagFall => write!(f, "flag fall"),
+            Self::Adjudication => write!(f, "adjudication"),
         }
     }
 }
@@ -228,8 +243,16 @@ pub fn play_game(white: &mut UciEngine, black: &mut UciEngine, config: &GameConf
             Color::White => &mut *white,
             Color::Black => &mut *black,
         };
-        if let Err(reason) = game.play_turn(engine) {
-            return game.outcome(win_for(game.board.turn().other()), reason);
+        let called = match game.play_turn(engine) {
+            Ok(called) => called,
+            Err(reason) => return game.outcome(win_for(game.board.turn().other()), reason),
+        };
+        // The rules name the ending when the move that settled the scores also ended
+        // the game.
+        if let Some(result) = called
+            && game.result_by_rules(config.max_moves).is_none()
+        {
+            return game.outcome(result, GameEndReason::Adjudication);
         }
     }
 }
@@ -274,13 +297,15 @@ impl Clocks {
     }
 }
 
-/// A game in progress: the position, the moves that reached it and the clocks.
+/// A game in progress: the position, the moves that reached it, the clocks and the
+/// engines' scores so far.
 struct Game<'a> {
     /// The start FEN to send engines, or `None` for the standard start.
     start_fen: Option<&'a str>,
     board: Board,
     moves: Vec<String>,
     clocks: Clocks,
+    adjudicator: Adjudicator,
 }
 
 impl<'a> Game<'a> {
@@ -290,6 +315,7 @@ impl<'a> Game<'a> {
             board: config.start.board.clone(),
             moves: Vec::new(),
             clocks: Clocks::new(config),
+            adjudicator: Adjudicator::new(MATCH_ADJUDICATION),
         }
     }
 
@@ -309,9 +335,9 @@ impl<'a> Game<'a> {
         }
     }
 
-    /// Asks `engine` for the side to move's move and plays it, or says why
-    /// that side loses instead.
-    fn play_turn(&mut self, engine: &mut UciEngine) -> Result<(), GameEndReason> {
+    /// Asks `engine` for the side to move's move and plays it, returning the result if the
+    /// engines' scores now settle the game, or says why that side loses instead.
+    fn play_turn(&mut self, engine: &mut UciEngine) -> Result<Option<GameResult>, GameEndReason> {
         engine
             .set_position(self.start_fen, &self.moves)
             .map_err(|_| GameEndReason::EngineCrash)?;
@@ -327,9 +353,13 @@ impl<'a> Game<'a> {
             report_rejected_move(&engine.name, &bestmove, &self.board);
             return Err(GameEndReason::IllegalMove);
         };
+        let called = reply.score.and_then(|score| {
+            self.adjudicator
+                .observe(score.into(), self.board.turn(), self.moves.len())
+        });
         self.board.make_move(m);
         self.moves.push(bestmove);
-        Ok(())
+        Ok(called)
     }
 }
 
@@ -405,6 +435,77 @@ mod tests {
             outcome_of("4k3/8/8/8/8/8/8/4K1N1 w - - 0 1"),
             Some((GameResult::Draw, GameEndReason::InsufficientMaterial))
         );
+    }
+
+    /// An engine that plays a fixed opening's next move, reporting `score cp <score>`
+    /// before each.
+    #[cfg(unix)]
+    fn scripted_engine(score: i32) -> String {
+        format!(
+            r#"#!/bin/sh
+plies=0
+while read -r line; do
+    case "$line" in
+        uci) echo uciok ;;
+        isready) echo readyok ;;
+        "position startpos moves "*) set -- $line; plies=$(($# - 3)) ;;
+        position*) plies=0 ;;
+        go*)
+            set -- e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5 b1c3 d7d6
+            shift $plies
+            echo "info depth 1 score cp {score}"
+            echo "bestmove $1" ;;
+        quit) exit 0 ;;
+    esac
+done
+"#
+        )
+    }
+
+    /// Plays a game of at most five moves each between engines reporting these scores.
+    #[cfg(unix)]
+    fn play_scripted_game(name: &str, white_score: i32, black_score: i32) -> GameOutcome {
+        use crate::test_support::write_engine;
+        let dir = std::env::temp_dir().join(format!("chess-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let white_path = write_engine(&dir, "white", &scripted_engine(white_score));
+        let black_path = write_engine(&dir, "black", &scripted_engine(black_score));
+        let mut white = UciEngine::start(&white_path, &[], None).unwrap();
+        let mut black = UciEngine::start(&black_path, &[], None).unwrap();
+        let clock = GameClock {
+            base: Millis::new(60_000),
+            increment: Millis::ZERO,
+        };
+        let config = GameConfig {
+            white_clock: clock,
+            black_clock: clock,
+            max_moves: 5,
+            start: StartPosition::parse(START_FEN).unwrap(),
+        };
+
+        let outcome = play_game(&mut white, &mut black, &config);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        outcome
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_both_engines_see_as_won_is_adjudicated_after_three_moves_each() {
+        let outcome = play_scripted_game("agreed-win", 1500, -1500);
+
+        assert_eq!(outcome.result, GameResult::WhiteWin);
+        assert_eq!(outcome.reason, GameEndReason::Adjudication);
+        assert_eq!(outcome.move_count, 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_each_engine_thinks_it_is_winning_is_played_on() {
+        let outcome = play_scripted_game("disputed-win", 1500, 1500);
+
+        assert_eq!(outcome.reason, GameEndReason::MoveLimitExceeded);
+        assert_eq!(outcome.move_count, 10);
     }
 
     #[test]

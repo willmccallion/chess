@@ -301,7 +301,8 @@ fn print_colour_row(label: &str, wdl: Wdl) {
 
 /// How many games ended each way, in a fixed order.
 fn print_terminations(standings: &Standings) {
-    const ENDINGS: [(&str, GameEndReason); 9] = [
+    const ENDINGS: [(&str, GameEndReason); 10] = [
+        ("Adjudication", GameEndReason::Adjudication),
         ("Checkmate", GameEndReason::Checkmate),
         ("Stalemate", GameEndReason::Stalemate),
         ("Repetition", GameEndReason::Repetition),
@@ -805,17 +806,10 @@ done
 "#;
 
     #[cfg(unix)]
-    fn write_engine(dir: &Path, name: &str, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[cfg(unix)]
     #[test]
     fn a_worker_stops_when_a_crashed_engine_cannot_be_restarted() {
+        use crate::test_support::write_engine;
+
         let dir = std::env::temp_dir().join(format!("chess-respawn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut config = config_with(&[], START_FEN);

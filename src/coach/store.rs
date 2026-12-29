@@ -64,7 +64,8 @@ impl Ending {
             GameEndReason::FlagFall => Some(Self::Timeout),
             GameEndReason::MoveLimitExceeded
             | GameEndReason::IllegalMove
-            | GameEndReason::EngineCrash => None,
+            | GameEndReason::EngineCrash
+            | GameEndReason::Adjudication => None,
         }
     }
 
