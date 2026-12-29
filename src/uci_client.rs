@@ -1,3 +1,4 @@
+use crate::search::Score;
 use crate::time::Millis;
 use crate::types::Centipawns;
 use std::fmt;
@@ -9,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(600);
+const MOVE_TIMEOUT: Duration = Duration::from_secs(300);
 const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A UCI score from the side to move's point of view.
@@ -33,6 +35,15 @@ impl UciScore {
             "cp" => Some(Self::Centipawns(Centipawns::new(value))),
             "mate" => Some(Self::Mate(value)),
             _ => None,
+        }
+    }
+}
+
+impl From<UciScore> for Score {
+    fn from(score: UciScore) -> Self {
+        match score {
+            UciScore::Centipawns(cp) => Self::Centipawns(cp),
+            UciScore::Mate(moves) => Self::MateIn(moves),
         }
     }
 }
@@ -100,10 +111,6 @@ pub enum EngineError {
     Died {
         engine: String,
     },
-    /// A `bestmove` line without a move.
-    MalformedBestMove {
-        engine: String,
-    },
 }
 
 impl fmt::Display for EngineError {
@@ -115,9 +122,6 @@ impl fmt::Display for EngineError {
             Self::Send { engine, source } => write!(f, "send to {engine}: {source}"),
             Self::TimedOut { engine } => write!(f, "{engine}: read timed out"),
             Self::Died { engine } => write!(f, "{engine}: engine process died"),
-            Self::MalformedBestMove { engine } => {
-                write!(f, "{engine}: malformed bestmove response")
-            }
         }
     }
 }
@@ -307,13 +311,15 @@ impl UciEngine {
         }
     }
 
+    /// Searches the current position on the clock; the reply holds the move and the last
+    /// exact score reported for it.
     pub fn go(
         &mut self,
         wtime: Millis,
         btime: Millis,
         winc: Millis,
         binc: Millis,
-    ) -> Result<String, EngineError> {
+    ) -> Result<Analysis, EngineError> {
         let least = Millis::new(1);
         self.send(&format!(
             "go wtime {} btime {} winc {} binc {}",
@@ -322,13 +328,7 @@ impl UciEngine {
             winc,
             binc
         ))?;
-        let line = self.read_until(|l| l.starts_with("bestmove"), Duration::from_secs(300))?;
-        line.split_whitespace()
-            .nth(1)
-            .map(std::string::ToString::to_string)
-            .ok_or_else(|| EngineError::MalformedBestMove {
-                engine: self.name.clone(),
-            })
+        self.read_search(MOVE_TIMEOUT)
     }
 
     /// Searches `fen` with the given `go` arguments (e.g. `depth 12`) from a fresh game.
@@ -336,9 +336,13 @@ impl UciEngine {
         self.new_game()?;
         self.send(&format!("position fen {fen}"))?;
         self.send(&format!("go {go_args}"))?;
+        self.read_search(ANALYSIS_TIMEOUT)
+    }
 
+    /// Reads a search's output up to its `bestmove`, keeping the last exact score.
+    fn read_search(&self, timeout: Duration) -> Result<Analysis, EngineError> {
         let mut latest: Option<(u32, UciScore)> = None;
-        let deadline = std::time::Instant::now() + ANALYSIS_TIMEOUT;
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let line = match self.lines.recv_timeout(remaining) {
@@ -418,6 +422,14 @@ mod tests {
     fn mate_score_is_parsed() {
         let line = "info depth 5 score mate -3 pv a1a8";
         assert_eq!(parse_info_line(line), Some((5, UciScore::Mate(-3))));
+    }
+
+    #[test]
+    fn uci_scores_become_search_scores_for_the_same_side() {
+        let cp = Centipawns::new(-34);
+
+        assert_eq!(Score::from(UciScore::Centipawns(cp)), Score::Centipawns(cp));
+        assert_eq!(Score::from(UciScore::Mate(-3)), Score::MateIn(-3));
     }
 
     #[test]

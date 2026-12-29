@@ -317,11 +317,12 @@ impl<'a> Game<'a> {
             .map_err(|_| GameEndReason::EngineCrash)?;
         let start = Instant::now();
         let c = &self.clocks;
-        let bestmove = engine
+        let reply = engine
             .go(c.white, c.black, c.white_increment, c.black_increment)
             .map_err(|_| GameEndReason::EngineCrash)?;
         self.clocks
             .charge(self.board.turn(), Millis::from_duration(start.elapsed()))?;
+        let bestmove = reply.best_move.unwrap_or_default();
         let Some(m) = parse_uci_move(&self.board, &bestmove) else {
             report_rejected_move(&engine.name, &bestmove, &self.board);
             return Err(GameEndReason::IllegalMove);
