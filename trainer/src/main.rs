@@ -10,9 +10,9 @@ use chess_trainer::binpack::{self, is_quiet_training_position};
 use clap::Parser;
 use std::fs::File;
 
-const BATCH_SIZE: usize = 16_384;
-/// About 100M positions per superbatch.
-const BATCHES_PER_SUPERBATCH: usize = 6104;
+const DEFAULT_BATCH_SIZE: usize = 16_384;
+/// About 100M positions per superbatch, whatever the batch size, so schedules compare.
+const SUPERBATCH_POSITIONS: usize = 6104 * DEFAULT_BATCH_SIZE;
 /// The cosine schedule ends at this fraction of the starting learning rate.
 const FINAL_LR_FRACTION: f32 = 0.3 * 0.3 * 0.3 * 0.3 * 0.3;
 /// Memory for positions decoded from binpacks ahead of the GPU.
@@ -66,6 +66,10 @@ struct Args {
     /// How each position's miss is scored
     #[arg(long, value_enum, default_value_t = Loss::Squared)]
     loss: Loss,
+    /// Positions per batch; it must split a superbatch evenly, as any power of two up to
+    /// 131072 does, so a superbatch keeps the same positions in fewer, larger batches
+    #[arg(long, default_value_t = DEFAULT_BATCH_SIZE, value_parser = parse_batch_size)]
+    batch_size: usize,
     /// Starting learning rate, decayed along a cosine to a small fraction of it
     #[arg(long, default_value_t = 0.002)]
     lr: f32,
@@ -88,6 +92,17 @@ struct Args {
     /// for data scored on another scale than the format's usual one (`binpack_stats` fits it)
     #[arg(long)]
     score_scale: Option<f32>,
+}
+
+/// A batch size that splits a superbatch into whole batches.
+fn parse_batch_size(text: &str) -> Result<usize, String> {
+    let batch_size: usize = text.parse().map_err(|e| format!("{text}: {e}"))?;
+    if !SUPERBATCH_POSITIONS.is_multiple_of(batch_size) {
+        return Err(format!(
+            "{batch_size} does not divide a superbatch of {SUPERBATCH_POSITIONS} positions"
+        ));
+    }
+    Ok(batch_size)
 }
 
 /// The game result's share of each target over the run, constant unless --wdl-end is given.
@@ -175,8 +190,8 @@ fn main() -> Result<(), String> {
         net_id: args.net_id,
         eval_scale: args.score_scale.unwrap_or_else(|| format.score_scale()),
         steps: TrainingSteps {
-            batch_size: BATCH_SIZE,
-            batches_per_superbatch: BATCHES_PER_SUPERBATCH,
+            batch_size: args.batch_size,
+            batches_per_superbatch: SUPERBATCH_POSITIONS / args.batch_size,
             start_superbatch,
             end_superbatch: args.superbatches,
         },
@@ -234,6 +249,25 @@ mod tests {
     #[test]
     fn the_power_loss_is_chosen_by_name() {
         assert_eq!(parse(&["--loss", "power-2.5"]).loss, Loss::Power2_5);
+    }
+
+    #[test]
+    fn batch_sizes_that_split_a_superbatch_are_accepted() {
+        assert_eq!(parse(&[]).batch_size, 16_384);
+        assert_eq!(parse(&["--batch-size", "65536"]).batch_size, 65_536);
+        assert_eq!(parse(&["--batch-size", "131072"]).batch_size, 131_072);
+    }
+
+    #[test]
+    fn batch_sizes_that_leave_part_of_a_superbatch_are_rejected() {
+        let required = ["chess-trainer", "data.binpack", "--net-id", "net"];
+        for batch_size in ["0", "10000", "262144", "big"] {
+            let flag = ["--batch-size", batch_size];
+
+            let parsed = Args::try_parse_from(required.iter().chain(&flag));
+
+            assert!(parsed.is_err(), "{batch_size}");
+        }
     }
 
     #[test]
