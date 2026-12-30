@@ -2,7 +2,7 @@
 import math
 import unittest
 
-from experiment_logs import elo_with_error, parse_match, parse_training, training_settings
+from experiment_logs import elo_with_error, format_elo, parse_match, parse_training, training_settings
 
 TRAINING_HEADER = """\
      Running `target/release/chess-trainer june.binpack --net-id net-a --threads 10 --lr 0.001 --wdl 0.0 --wdl-end 0.3`
@@ -93,6 +93,17 @@ class EloWithError(unittest.TestCase):
     def test_a_clean_sweep_is_infinite(self):
         self.assertEqual(elo_with_error(3, 0, 0)[0], math.inf)
         self.assertEqual(elo_with_error(0, 0, 3)[0], -math.inf)
+
+
+class FormatElo(unittest.TestCase):
+    def test_an_estimate_that_rounds_to_zero_has_no_sign(self):
+        self.assertEqual([format_elo(-0.4, 28), format_elo(0.4, 28)], ["0 ±28", "0 ±28"])
+
+    def test_other_estimates_keep_their_sign(self):
+        self.assertEqual(
+            [format_elo(9.2, 5), format_elo(-7.1, 6), format_elo(math.inf, math.inf)],
+            ["+9 ±5", "-7 ±6", "+inf"],
+        )
 
 
 if __name__ == "__main__":
