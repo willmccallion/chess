@@ -10,3 +10,4 @@ results*
 /data
 /trainer/target
 /trainer/checkpoints
+__pycache__/
