@@ -207,7 +207,7 @@ cargo run --release -- bench 16 --hash 64
 
 ### Matches and SPRT testing
 
-`challenge` plays two UCI engines against each other. With `--openings`, each sampled opening is played twice with colors swapped, results are reported as pentanomial pair statistics, and `--sprt` stops as soon as the test is decided. `--e1-name` and `--e2-name` label the engines in the output, which otherwise shows their file names.
+`challenge` plays two UCI engines against each other. With `--openings`, each sampled opening is played twice with colors swapped, results are reported as pentanomial pair statistics with a progress line every 100 games, and `--sprt` stops as soon as the test is decided. `--e1-name` and `--e2-name` label the engines in the output, which otherwise shows their file names.
 
 ```bash
 # New build vs a saved older build, stop when +0..+5 Elo is decided
@@ -316,6 +316,15 @@ curl -s https://database.lichess.org/standard/lichess_db_standard_rated_2024-01.
 target/release/chess --eval own --own-net <net> datagen --out data/gen12a.txt \
   --openings data/lichess-openings.fen --min-random-plies 0 --max-random-plies 2
 ```
+
+`tools/pipeline.sh <plan>` screens several training changes unattended, training the next network while the last one plays its matches; the plan's format is at the top of the script. `tools/long-run.sh <net-id> <trainer args>` trains a full-length network and tests it. Both log to `data/` in the main checkout. To follow them, or any other training run or match logged there:
+
+```bash
+tools/status.py          # what is running, its progress and finish time, and the latest results
+tools/status.py --once   # the same, printed once
+```
+
+Each finished match of theirs adds a line to `data/results.tsv` with its score, verdict and training settings; `tools/record_result.py <match log>` adds one by hand. `tools/bench_history.py <net>` builds and benches the current commit and adds its speed to `data/bench.tsv`, compared with the commit before it in the file.
 
 `tools/pgo-build.sh <net>` builds a profile-guided release binary, a few percent faster, by profiling searches and self-play with that network.
 
