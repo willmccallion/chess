@@ -5,6 +5,7 @@ use super::arch::{
 };
 use crate::eval::full_threats::THREAT_DIMENSIONS;
 use crate::eval::layer_simd::scramble_for_sparse;
+use crate::huge_pages::huge_page_vec;
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::fmt;
 use std::fs::File;
@@ -231,7 +232,7 @@ fn read_transformer<R: Read>(
     expect_hash(reader, transformer_hash(kind), "feature transformer")?;
     let half_dims = kind.half_dims();
     let mut biases = vec![0i16; half_dims];
-    let mut weights = vec![0i16; PSQ_DIMENSIONS * half_dims];
+    let mut weights = huge_page_vec(PSQ_DIMENSIONS * half_dims, 0i16);
     let mut psqt = vec![0i32; PSQ_DIMENSIONS * PSQT_BUCKETS];
 
     let mut block = Leb128Block::open(reader)?;
@@ -239,7 +240,7 @@ fn read_transformer<R: Read>(
     block.close()?;
 
     let threats = if kind.uses_threats() {
-        let mut threat_weights = vec![0i8; THREAT_DIMENSIONS * half_dims];
+        let mut threat_weights = huge_page_vec(THREAT_DIMENSIONS * half_dims, 0i8);
         reader.read_i8_into(&mut threat_weights)?;
 
         let mut block = Leb128Block::open(reader)?;

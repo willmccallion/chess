@@ -3,6 +3,7 @@
 //! Each slot stores `key ^ data` next to `data`; a torn write from a racing thread
 //! fails the key check on the next probe instead of returning a corrupt entry.
 
+use crate::huge_pages::{HUGE_PAGE_BYTES, advise_huge_pages};
 use crate::search::{Depth, SearchScore, TtScore};
 use crate::types::{Move, ZKey};
 use std::sync::Arc;
@@ -168,9 +169,6 @@ struct Cluster {
     slots: [Slot; CLUSTER_SIZE],
 }
 
-/// Linux's transparent huge page size on x86-64.
-const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
-
 /// Clusters starting on a huge-page boundary, which the kernel is asked to back with huge
 /// pages: a probe anywhere in a large table then rarely misses the TLB as well as the cache.
 struct HugePageClusters {
@@ -203,18 +201,6 @@ impl HugePageClusters {
         &self.memory[self.start..]
     }
 }
-
-/// Asks the kernel to back `bytes` from `start` with transparent huge pages. Only a hint:
-/// where it is refused (no THP support, or `start` unaligned) the memory keeps normal pages.
-#[cfg(target_os = "linux")]
-fn advise_huge_pages(start: *const Cluster, bytes: usize) {
-    // SAFETY: the range lies inside an allocation the caller owns, and MADV_HUGEPAGE only
-    // changes how its pages are backed, never their contents or validity.
-    let _refused = unsafe { libc::madvise(start.cast_mut().cast(), bytes, libc::MADV_HUGEPAGE) };
-}
-
-#[cfg(not(target_os = "linux"))]
-const fn advise_huge_pages(_start: *const Cluster, _bytes: usize) {}
 
 struct TransTable {
     clusters: HugePageClusters,
