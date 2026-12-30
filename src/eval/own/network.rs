@@ -7,6 +7,7 @@ use crate::eval::full_threats::THREAT_DIMENSIONS;
 use crate::eval::layer_simd::{
     PairwiseRounding, pairwise_clipped_product, scramble_for_sparse, sparse_affine_16,
 };
+use crate::huge_pages::huge_page_vec;
 use crate::types::Centipawns;
 use std::fmt;
 use std::path::Path;
@@ -317,12 +318,14 @@ impl Network {
             });
         }
         let mut reader = Reader { bytes };
-        let feature_weights = (0..PIECE_INPUTS * HIDDEN)
-            .map(|_| reader.i16_within("feature", MAX_FEATURE_WEIGHT))
-            .collect::<Result<_, _>>()?;
-        let threat_weights = (0..THREAT_INPUTS * HIDDEN)
-            .map(|_| reader.i8_within("threat", MAX_THREAT_WEIGHT))
-            .collect::<Result<_, _>>()?;
+        let mut feature_weights = huge_page_vec(PIECE_INPUTS * HIDDEN, 0);
+        for weight in &mut feature_weights {
+            *weight = reader.i16_within("feature", MAX_FEATURE_WEIGHT)?;
+        }
+        let mut threat_weights = huge_page_vec(THREAT_INPUTS * HIDDEN, 0);
+        for weight in &mut threat_weights {
+            *weight = reader.i8_within("threat", MAX_THREAT_WEIGHT)?;
+        }
         let mut feature_bias = Column::ZERO;
         for value in &mut feature_bias.0 {
             *value = reader.i16_within("feature bias", MAX_BIAS_WEIGHT)?;
@@ -362,8 +365,8 @@ impl Network {
             })
             .collect();
         Ok(Self {
-            feature_weights,
-            threat_weights,
+            feature_weights: feature_weights.into(),
+            threat_weights: threat_weights.into(),
             feature_bias,
             layer_stacks,
         })

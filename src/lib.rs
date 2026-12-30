@@ -10,6 +10,7 @@ pub mod eval;
 pub use board::fen;
 pub mod game_runner;
 pub mod history;
+mod huge_pages;
 pub mod human_openings;
 pub mod legality;
 pub mod magics;
