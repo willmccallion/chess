@@ -19,6 +19,7 @@ superbatches=60
 training_data=$data/leela/test80-2024-06-jun-2tb7p.min-v2.v6.binpack
 # Fixed-node matches at this concurrency left training at full speed.
 training_concurrency=14
+# Three recipes scored -14, -18 and +8 Elo here and -14, -10 and +8 at superbatch 60.
 early_superbatch=20
 # Low bounds, so that only nets clearly behind are stopped: recipes that change over the run
 # are judged part-way through their change.
