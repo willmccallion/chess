@@ -23,8 +23,9 @@ time_control=(--time 10000 --inc 100)
 # Concurrency 22 played 2717 games/hour on the idle machine, 18 played 2276.
 idle_concurrency=22
 
+# `exec` leaves no shell in between, so that a signal to this job's child reaches the command.
 in_trainer_shell() {
-    (cd "$root/trainer" && nix develop "$root#trainer" -c "$@")
+    (cd "$root/trainer" && exec nix develop "$root#trainer" -c "$@")
 }
 
 in_engine_shell() {
@@ -96,14 +97,18 @@ play_match() {
     in_engine_shell "$tools/record_result.py" "$log"
 }
 
-# sprt_then_confirm <net> <rival> <elo0,elo1> <command that prints the concurrency>
-# The SPRT searches fixed nodes. A pass is played again on the clock, at a fixed length and
-# on other openings, because an SPRT that stops early overstates the gain and a node count
-# hides a net that evaluates slower.
-sprt_then_confirm() {
+# passes_sprt <net> <rival> <elo0,elo1> <concurrency>, searching fixed nodes
+passes_sprt() {
     local net=$1 rival=$2 bounds=$3 concurrency=$4 name=$1-vs-$2
-    play_match "$name" "$net" "$rival" "$screening_rounds" "$($concurrency)" \
-        --nodes "$screening_nodes" "--sprt=$bounds" || return 1
-    grep -q "H1 accepted" "$data/$name.log" || return 0
-    play_match "$name-confirm" "$net" "$rival" "$timed_rounds" "$($concurrency)" "${time_control[@]}"
+    play_match "$name" "$net" "$rival" "$screening_rounds" "$concurrency" \
+        --nodes "$screening_nodes" "--sprt=$bounds" && grep -q "H1 accepted" "$data/$name.log"
+}
+
+# Plays a net that passed again on the clock, at a fixed length and on other openings: an
+# SPRT that stops early overstates the gain, and a node count hides a slower net. Needs an
+# otherwise idle machine.
+confirm_on_the_clock() {
+    local net=$1 rival=$2
+    play_match "$net-vs-$rival-confirm" "$net" "$rival" "$timed_rounds" "$idle_concurrency" \
+        "${time_control[@]}"
 }

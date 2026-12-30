@@ -324,7 +324,7 @@ target/release/chess --eval own --own-net <net> datagen --out data/gen12a.txt \
   --openings data/lichess-openings.fen --min-random-plies 0 --max-random-plies 2
 ```
 
-`tools/pipeline.sh <plan>` screens several training changes unattended, training the next network while the last one plays its matches; the plan's format is at the top of the script. `tools/long-run.sh <net-id> <trainer args>` trains a full-length network and tests it. Both log to `data/` in the main checkout. To follow them, or any other training run or match logged there:
+`tools/pipeline.sh <plan>` screens several training changes unattended. It trains the next network while the last one plays its matches, stops a training whose early checkpoint is clearly behind the baseline's, and ends with timed games for the networks that passed; the plan's format is at the top of the script. `tools/long-run.sh <net-id> <trainer args>` trains a full-length network and tests it. Both log to `data/` in the main checkout. To follow them, or any other training run or match logged there:
 
 ```bash
 tools/status.py          # what is running, its progress and finish time, and the latest results
