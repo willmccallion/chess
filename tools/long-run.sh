@@ -5,7 +5,7 @@
 #   long-run.sh all-b64k --lr 0.001 --wdl 0.15 --batch-size 65536
 # To continue a stopped run, repeat its arguments and add --resume <checkpoint directory>.
 # Then validate every 100th checkpoint on May, check the engine against float, play an SPRT
-# against all-kb16-1000 (and a fixed-length match if it passes), and play 1000 rounds
+# at fixed nodes against all-kb16-1000 (and 4000 timed games if it passes), and play 1000 rounds
 # against Stockfish 18's net.
 set -uo pipefail
 # shellcheck source=experiment_steps.sh
@@ -31,5 +31,5 @@ check_engine_against_float "$net"
 
 idle_machine_concurrency() { echo "$idle_concurrency"; }
 sprt_then_confirm "$net" "$best_net" 0,10 idle_machine_concurrency
-play_match "$net-vs-$stockfish_net" "$net" "$stockfish_net" 1000 "$idle_concurrency"
+play_match "$net-vs-$stockfish_net" "$net" "$stockfish_net" 1000 "$idle_concurrency" "${time_control[@]}"
 echo "long run done"

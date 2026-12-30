@@ -6,8 +6,8 @@
 #   <net-id> <baseline net> <elo0,elo1> <trainer args...>
 #   fin-jun-x fin-jun-orig-60 0,10 --lr 0.001 --wdl 0.15
 # It trains 60 superbatches on June 2024, validates on May, checks the engine against float
-# and plays an SPRT against the baseline, then a fixed-length match if that passes. The
-# baseline may come from an earlier line. To play a net that is already trained, write
+# and plays an SPRT at fixed nodes against the baseline, then 4000 timed games if that
+# passes. The baseline may come from an earlier line. To play a net that is already trained, write
 # "trained" in place of the trainer args.
 set -uo pipefail
 # shellcheck source=experiment_steps.sh

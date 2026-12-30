@@ -18,6 +18,8 @@ BOOKKEEPING_FLAGS = {"--net-id", "--out", "--threads", "--save-rate", "--resume"
 
 TOURNAMENT = re.compile(r"^Tournament: (\S+) vs (\S+)$", re.M)
 ROUNDS = re.compile(r"^Rounds: (\d+), Concurrency: (\d+)", re.M)
+NODES_PER_MOVE = re.compile(r"^Nodes per move: (\d+)", re.M)
+TIME_CONTROL = re.compile(r"^Time control: (\d+)ms \+ (\d+)ms/move$", re.M)
 SPRT_BOUNDS = re.compile(r"^SPRT: elo0=(\S+) elo1=(\S+)", re.M)
 GAME = re.compile(r"^Game +\d+/\d+: (\S+) vs \S+ -> (1-0|0-1|1/2-1/2) ", re.M)
 RUNNING_LLR = re.compile(r"^  SPRT: LLR (\S+) \[(\S+), (\S+)\]", re.M)
@@ -55,6 +57,7 @@ class Match:
     games: int
     rounds: int
     concurrency: int
+    pace: str
     elo: float
     elo_error: float
     sprt_bounds: str
@@ -113,6 +116,15 @@ def elo_with_error(wins, draws, losses):
     return elo, Z_95 * math.sqrt(variance / games) * elo_per_score
 
 
+def match_pace(text):
+    """What limited the engines: `10+0.1` seconds or `10k nodes`, or `time odds`."""
+    if nodes := NODES_PER_MOVE.search(text):
+        return f"{int(nodes[1]) / 1000:g}k nodes"
+    if clock := TIME_CONTROL.search(text):
+        return f"{int(clock[1]) / 1000:g}+{int(clock[2]) / 1000:g}"
+    return "time odds"
+
+
 def parse_match(text):
     """The match `text` logs, or None if it isn't a match log."""
     players, rounds = TOURNAMENT.search(text), ROUNDS.search(text)
@@ -138,6 +150,7 @@ def parse_match(text):
         games=wins + draws + losses,
         rounds=int(rounds[1]),
         concurrency=int(rounds[2]),
+        pace=match_pace(text),
         elo=elo,
         elo_error=elo_error,
         sprt_bounds=f"{bounds[1]},{bounds[2]}" if bounds else "",

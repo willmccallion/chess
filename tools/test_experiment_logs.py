@@ -74,6 +74,14 @@ class ParseMatch(unittest.TestCase):
         self.assertEqual((match.elo, match.elo_error, match.verdict), (3, 7, "H1 accepted"))
         self.assertTrue(match.is_finished)
 
+    def test_the_pace_is_the_clock_or_the_nodes_per_move(self):
+        by_nodes = MATCH_HEADER.replace("Time control: 10000ms + 100ms/move", "Nodes per move: 10000")
+        odds = MATCH_HEADER.replace("10000ms + 100ms/move", "new 10000ms + 100ms/move, old 5000ms + 50ms/move")
+
+        paces = [parse_match(header).pace for header in (MATCH_HEADER, by_nodes, odds)]
+
+        self.assertEqual(paces, ["10+0.1", "10k nodes", "time odds"])
+
     def test_a_match_without_games_has_an_unknown_elo(self):
         match = parse_match(MATCH_HEADER)
 
