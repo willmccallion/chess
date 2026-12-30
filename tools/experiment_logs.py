@@ -150,4 +150,6 @@ def parse_match(text):
 def format_elo(elo, elo_error):
     if math.isinf(elo):
         return "+inf" if elo > 0 else "-inf"
-    return f"{elo:+.0f} ±{elo_error:.0f}"
+    # Rounding to an integer first keeps a score just below even from showing as -0.
+    estimate = round(elo)
+    return f"{estimate:+d} ±{elo_error:.0f}" if estimate else f"0 ±{elo_error:.0f}"
