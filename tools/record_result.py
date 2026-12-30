@@ -14,7 +14,7 @@ from pathlib import Path
 from experiment_logs import data_dir, format_elo, parse_match, training_settings
 
 RESULTS_FILE = "results.tsv"
-COLUMNS = ["finished", "net", "rival", "games", "elo", "sprt", "verdict", "settings", "log"]
+COLUMNS = ["finished", "net", "rival", "pace", "games", "elo", "sprt", "verdict", "settings", "log"]
 
 
 def settings_of(net, logs):
@@ -34,6 +34,7 @@ def result_row(log):
         "finished": datetime.fromtimestamp(log.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
         "net": match.net,
         "rival": match.rival,
+        "pace": match.pace,
         "games": match.games,
         "elo": format_elo(match.elo, match.elo_error),
         "sprt": match.sprt_bounds,

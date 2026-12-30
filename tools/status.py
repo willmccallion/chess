@@ -74,7 +74,7 @@ def training_lines(training, now):
 
 
 def match_lines(match, started, now):
-    game = f"game {match.games}/{match.rounds}, {match.concurrency} at once"
+    game = f"game {match.games}/{match.rounds}, {match.concurrency} at once, {match.pace}"
     lines = [
         title("MATCH", MAGENTA, f"{styled(match.net, BOLD)} vs {match.rival}"),
         f"  {progress_bar(match.games / match.rounds, MAGENTA)}  {game}",
@@ -140,7 +140,7 @@ def result_lines(data):
     return [title("RESULTS", BLUE, styled("newest first", DIM))] + [
         f"  {styled(row['finished'][5:], DIM)}  {name:{name_width}}  "
         f"{styled(f'{row['elo']:>10} Elo', recorded_elo_color(row['elo']))}  "
-        f"{row['games']:>5} games  {verdict_text(row['verdict'], row['sprt'])}"
+        f"{row['games']:>5} games  {styled(f'{row['pace']:9}', DIM)}  {verdict_text(row['verdict'], row['sprt'])}"
         for row, name in zip(rows, names)
     ]
 

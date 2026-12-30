@@ -14,7 +14,12 @@ validation=$data/val-leela-may24.txt
 # The match opponent that is Stockfish 18's own net, built into the engine.
 stockfish_net=sf18-net
 loader_threads=10
-match_rounds=4000
+# Screening matches search this many nodes a move, about 8 times the games an hour of 10+0.1.
+# On two pairs of nets they agreed with timed matches, and 25000 nodes agreed with 10000.
+screening_nodes=10000
+screening_rounds=20000
+timed_rounds=4000
+time_control=(--time 10000 --inc 100)
 # Concurrency 22 played 2717 games/hour on the idle machine, 18 played 2276.
 idle_concurrency=22
 
@@ -83,8 +88,7 @@ play_match() {
     # shellcheck disable=SC2016 # expanded inside the dev shell, which sets the book
     in_engine_shell bash -c '"$@" --openings "$CHESS_BOOK_UHO"' _ \
         "$runner" challenge "$engine" "$engine" "${options[@]}" \
-        --time 10000 --inc 100 --rounds "$rounds" --concurrency "$concurrency" \
-        --seed "$seed" "$@" >"$log" 2>&1 ||
+        --rounds "$rounds" --concurrency "$concurrency" --seed "$seed" "$@" >"$log" 2>&1 ||
         { echo "$name: match FAILED, see $log"; return 1; }
     echo "== $name (concurrency $concurrency, opening seed $seed)"
     # The verdict has two spaces after "SPRT:", the running LLR lines one.
@@ -93,11 +97,13 @@ play_match() {
 }
 
 # sprt_then_confirm <net> <rival> <elo0,elo1> <command that prints the concurrency>
-# A pass is replayed at a fixed length on other openings, because an SPRT that stops early
-# overstates the gain.
+# The SPRT searches fixed nodes. A pass is played again on the clock, at a fixed length and
+# on other openings, because an SPRT that stops early overstates the gain and a node count
+# hides a net that evaluates slower.
 sprt_then_confirm() {
     local net=$1 rival=$2 bounds=$3 concurrency=$4 name=$1-vs-$2
-    play_match "$name" "$net" "$rival" "$match_rounds" "$($concurrency)" "--sprt=$bounds" || return 1
+    play_match "$name" "$net" "$rival" "$screening_rounds" "$($concurrency)" \
+        --nodes "$screening_nodes" "--sprt=$bounds" || return 1
     grep -q "H1 accepted" "$data/$name.log" || return 0
-    play_match "$name-confirm" "$net" "$rival" "$match_rounds" "$($concurrency)"
+    play_match "$name-confirm" "$net" "$rival" "$timed_rounds" "$($concurrency)" "${time_control[@]}"
 }
