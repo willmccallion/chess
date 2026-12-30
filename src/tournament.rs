@@ -1,6 +1,6 @@
 use crate::elo::{elo_error_95, elo_of};
 use crate::game_runner::{
-    GameClock, GameConfig, GameEndReason, GameOutcome, Outcome, StartPosition, Wdl, play_game,
+    GameClock, GameConfig, GameEndReason, GameOutcome, Outcome, Pace, StartPosition, Wdl, play_game,
 };
 use crate::sprt::{PairScore, Pentanomial, SprtConfig, SprtDecision};
 use crate::types::{Color, START_FEN};
@@ -12,13 +12,12 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// One side of a tournament: the engine binary, the UCI options it is given,
-/// the name it is shown under and its clock.
+/// One side of a tournament: the engine binary, the UCI options it is given
+/// and the name it is shown under.
 pub struct EngineSpec {
     pub path: PathBuf,
     pub options: Vec<(String, String)>,
     pub name: String,
-    pub clock: GameClock,
 }
 
 impl EngineSpec {
@@ -30,6 +29,8 @@ impl EngineSpec {
 pub struct TournamentConfig {
     pub engine1: EngineSpec,
     pub engine2: EngineSpec,
+    /// The pace of the games engine 1 plays as white; the others swap its sides.
+    pub pace: Pace,
     pub rounds: usize,
     pub concurrency: usize,
     /// Where every game starts when there are no openings.
@@ -58,13 +59,12 @@ const fn e1_color(game_idx: usize) -> Color {
 
 impl TournamentConfig {
     fn game_config(&self, game_idx: usize) -> GameConfig {
-        let (white_clock, black_clock) = match e1_color(game_idx) {
-            Color::White => (self.engine1.clock, self.engine2.clock),
-            Color::Black => (self.engine2.clock, self.engine1.clock),
+        let pace = match e1_color(game_idx) {
+            Color::White => self.pace,
+            Color::Black => self.pace.with_sides_swapped(),
         };
         GameConfig {
-            white_clock,
-            black_clock,
+            pace,
             max_moves: MAX_GAME_MOVES,
             start: self.start_for_game(game_idx).clone(),
         }
@@ -380,6 +380,23 @@ fn format_clock(clock: GameClock) -> String {
     format!("{}ms + {}ms/move", clock.base, clock.increment)
 }
 
+/// The header line saying what limits the engines' thinking.
+fn format_pace(config: &TournamentConfig) -> String {
+    match config.pace {
+        Pace::NodesPerMove(nodes) => format!("Nodes per move: {nodes}"),
+        Pace::Clocks { white, black } if white == black => {
+            format!("Time control: {}", format_clock(white))
+        }
+        Pace::Clocks { white, black } => format!(
+            "Time control: {} {}, {} {}",
+            config.engine1.name,
+            format_clock(white),
+            config.engine2.name,
+            format_clock(black)
+        ),
+    }
+}
+
 /// Plays the tournament and prints its results, or says why it cannot start.
 pub fn run_tournament(mut config: TournamentConfig) -> Result<(), String> {
     round_up_to_pairs(&mut config);
@@ -438,17 +455,7 @@ fn check_engine_paths(config: &TournamentConfig) -> Result<(), String> {
 fn print_header(config: &TournamentConfig) {
     let (e1, e2) = (&config.engine1, &config.engine2);
     println!("Tournament: {} vs {}", e1.name, e2.name);
-    if e1.clock == e2.clock {
-        println!("Time control: {}", format_clock(e1.clock));
-    } else {
-        println!(
-            "Time control: {} {}, {} {}",
-            e1.name,
-            format_clock(e1.clock),
-            e2.name,
-            format_clock(e2.clock)
-        );
-    }
+    println!("{}", format_pace(config));
     println!(
         "Rounds: {}, Concurrency: {}",
         config.rounds, config.concurrency
@@ -639,6 +646,7 @@ mod tests {
     use super::*;
     use crate::game_runner::GameResult;
     use crate::time::Millis;
+    use std::num::NonZeroU64;
 
     const OPENING_A: &str = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
     const OPENING_B: &str = "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1";
@@ -647,23 +655,29 @@ mod tests {
         StartPosition::parse(fen).unwrap()
     }
 
-    fn engine(name: &str, clock: GameClock) -> EngineSpec {
+    fn engine(name: &str) -> EngineSpec {
         EngineSpec {
             path: PathBuf::new(),
             options: Vec::new(),
             name: name.to_string(),
-            clock,
+        }
+    }
+
+    const fn clock(base_ms: i64) -> GameClock {
+        GameClock {
+            base: Millis::new(base_ms),
+            increment: Millis::new(10),
         }
     }
 
     fn config_with(openings: &[&str], start: &str) -> TournamentConfig {
-        let clock = GameClock {
-            base: Millis::new(1000),
-            increment: Millis::new(10),
-        };
         TournamentConfig {
-            engine1: engine("one", clock),
-            engine2: engine("two", clock),
+            engine1: engine("one"),
+            engine2: engine("two"),
+            pace: Pace::Clocks {
+                white: clock(1000),
+                black: clock(1000),
+            },
             rounds: 1,
             concurrency: 1,
             start: position(start),
@@ -819,6 +833,39 @@ mod tests {
         assert_eq!(first_halves, [false, false]);
         assert_eq!(second_halves, [true, true]);
         assert_eq!(standings.penta.counts(), [0, 1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn each_engine_keeps_its_own_clock_when_the_colours_swap() {
+        let mut config = config_with(&[], START_FEN);
+        config.pace = Pace::Clocks {
+            white: clock(1000),
+            black: clock(500),
+        };
+
+        let paces = [config.game_config(0).pace, config.game_config(1).pace];
+
+        assert_eq!(paces, [config.pace, config.pace.with_sides_swapped()]);
+    }
+
+    #[test]
+    fn the_header_says_what_limits_the_engines() {
+        let mut config = config_with(&[], START_FEN);
+        let even = format_pace(&config);
+        config.pace = Pace::Clocks {
+            white: clock(1000),
+            black: clock(500),
+        };
+        let odds = format_pace(&config);
+        config.pace = Pace::NodesPerMove(NonZeroU64::new(20_000).unwrap());
+        let nodes = format_pace(&config);
+
+        assert_eq!(even, "Time control: 1000ms + 10ms/move");
+        assert_eq!(
+            odds,
+            "Time control: one 1000ms + 10ms/move, two 500ms + 10ms/move"
+        );
+        assert_eq!(nodes, "Nodes per move: 20000");
     }
 
     #[test]

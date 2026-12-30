@@ -3,6 +3,7 @@ use crate::time::Millis;
 use crate::types::Centipawns;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -328,6 +329,13 @@ impl UciEngine {
             winc,
             binc
         ))?;
+        self.read_search(MOVE_TIMEOUT)
+    }
+
+    /// Searches `nodes` nodes of the current position, however long that takes; the reply is
+    /// as for `go`.
+    pub fn go_nodes(&mut self, nodes: NonZeroU64) -> Result<Analysis, EngineError> {
+        self.send(&format!("go nodes {nodes}"))?;
         self.read_search(MOVE_TIMEOUT)
     }
 

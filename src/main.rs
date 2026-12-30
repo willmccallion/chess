@@ -9,7 +9,7 @@ use chess::compare::{CompareConfig, run_compare};
 use chess::datagen::parse_training_line;
 use chess::eval;
 use chess::eval::own::{Network, WdlShare, position_loss};
-use chess::game_runner::{GameClock, StartPosition};
+use chess::game_runner::{GameClock, Pace, StartPosition};
 use chess::openings;
 use chess::perft::{divide, perft};
 use chess::search::Depth;
@@ -23,7 +23,7 @@ use chess::types::{Color, START_FEN};
 use chess::uci;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{BufRead, BufReader};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 /// The hash size SPSA's engines use unless `--option` says otherwise; many
@@ -568,6 +568,10 @@ struct ChallengeArgs {
     /// Increment for engine 2; defaults to --inc
     #[arg(long = "e2-inc", value_parser = parse_millis)]
     e2_inc: Option<Millis>,
+    /// Search this many nodes every move instead of playing on a clock. Results then ignore
+    /// the engines' speeds and the machine's load, which suits networks of one architecture
+    #[arg(long, conflicts_with_all = ["time", "inc", "e2_time", "e2_inc"])]
+    nodes: Option<NonZeroU64>,
     /// Number of games to play
     #[arg(long, default_value_t = 10)]
     rounds: usize,
@@ -601,6 +605,7 @@ impl ChallengeArgs {
             inc,
             e2_time,
             e2_inc,
+            nodes,
             rounds,
             concurrency,
             fen,
@@ -608,6 +613,19 @@ impl ChallengeArgs {
             seed,
             sprt,
         } = self;
+        let pace = match nodes {
+            Some(nodes) => Pace::NodesPerMove(nodes),
+            None => Pace::Clocks {
+                white: GameClock {
+                    base: time,
+                    increment: inc,
+                },
+                black: GameClock {
+                    base: e2_time.unwrap_or(time),
+                    increment: e2_inc.unwrap_or(inc),
+                },
+            },
+        };
         let pair_count = rounds.div_ceil(2);
         let openings = match openings {
             Some(path) => openings::sample_openings(&path, pair_count, seed)
@@ -621,20 +639,13 @@ impl ChallengeArgs {
                 name: tournament::engine_name(e1_name, &engine1),
                 path: engine1,
                 options: parse_options(&e1_options),
-                clock: GameClock {
-                    base: time,
-                    increment: inc,
-                },
             },
             engine2: EngineSpec {
                 name: tournament::engine_name(e2_name, &engine2),
                 path: engine2,
                 options: parse_options(&e2_options),
-                clock: GameClock {
-                    base: e2_time.unwrap_or(time),
-                    increment: e2_inc.unwrap_or(inc),
-                },
             },
+            pace,
             rounds,
             concurrency,
             start: StartPosition::parse(fen.as_deref().unwrap_or(START_FEN))
