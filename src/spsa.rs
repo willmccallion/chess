@@ -6,7 +6,7 @@
 //! (the schedule and step sizes follow `OpenBench`).
 
 use crate::game_runner::{
-    GameClock, GameConfig, GameEndReason, GameResult, Outcome, StartPosition, Wdl, play_game,
+    GameClock, GameConfig, GameEndReason, GameResult, Outcome, Pace, StartPosition, Wdl, play_game,
 };
 use crate::search_params::{PARAM_SPECS, ParamSpec};
 use crate::tournament::start_match_engine;
@@ -202,10 +202,11 @@ fn play_pair(
 ) -> Result<Option<(i32, [GameResult; 2])>, EngineError> {
     set_params(plus, &job.plus)?;
     set_params(minus, &job.minus)?;
-    let clock = config.clock;
     let game = GameConfig {
-        white_clock: clock,
-        black_clock: clock,
+        pace: Pace::Clocks {
+            white: config.clock,
+            black: config.clock,
+        },
         max_moves: MAX_MOVES,
         start: job.opening.clone(),
     };

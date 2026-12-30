@@ -216,6 +216,13 @@ target/release/chess challenge target/release/chess versions/old \
   --time 10000 --inc 100 --rounds 20000 --concurrency 8 \
   --openings "$CHESS_BOOK_UHO" --sprt 0,5
 
+# Two networks of one architecture, 25,000 nodes a move: many more games an hour, and
+# neither the engines' speeds nor the machine's load change the result
+target/release/chess challenge target/release/chess target/release/chess --nodes 25000 \
+  --e1-option OwnBook=false --e1-option Evaluator=own --e1-option OwnEvalFile=<new net> \
+  --e2-option OwnBook=false --e2-option Evaluator=own --e2-option OwnEvalFile=<old net> \
+  --rounds 20000 --concurrency 14 --openings "$CHESS_BOOK_UHO" --sprt 0,5
+
 # Against Stockfish at a limited strength
 target/release/chess challenge target/release/chess "$STOCKFISH" \
   --e1-option OwnBook=false --e2-option UCI_LimitStrength=true --e2-option UCI_Elo=3000 \

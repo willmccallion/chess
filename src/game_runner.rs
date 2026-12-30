@@ -2,8 +2,9 @@ use crate::adjudication::{AdjudicationRules, Adjudicator};
 use crate::board::Board;
 use crate::time::Millis;
 use crate::types::{Centipawns, Color, MoveList, START_FEN};
-use crate::uci_client::UciEngine;
+use crate::uci_client::{Analysis, UciEngine};
 use crate::uci_io::parse_uci_move;
+use std::num::NonZeroU64;
 use std::time::Instant;
 
 /// When engine matches stop playing a settled game: both engines see one side 1000 cp
@@ -144,6 +145,32 @@ pub struct GameClock {
     pub increment: Millis,
 }
 
+/// What limits the two sides' thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Clocks {
+        white: GameClock,
+        black: GameClock,
+    },
+    /// Both sides search this many nodes every move and no time is kept, so results depend
+    /// on neither the machine's load nor how fast each engine searches.
+    NodesPerMove(NonZeroU64),
+}
+
+impl Pace {
+    /// The pace with the two sides' clocks exchanged.
+    #[must_use]
+    pub const fn with_sides_swapped(self) -> Self {
+        match self {
+            Self::Clocks { white, black } => Self::Clocks {
+                white: black,
+                black: white,
+            },
+            Self::NodesPerMove(_) => self,
+        }
+    }
+}
+
 /// A position a game can start from: a FEN that reads as a legal board.
 #[derive(Clone)]
 pub struct StartPosition {
@@ -169,8 +196,7 @@ impl StartPosition {
 }
 
 pub struct GameConfig {
-    pub white_clock: GameClock,
-    pub black_clock: GameClock,
+    pub pace: Pace,
     pub max_moves: usize,
     pub start: StartPosition,
 }
@@ -272,13 +298,29 @@ struct Clocks {
 }
 
 impl Clocks {
-    const fn new(config: &GameConfig) -> Self {
+    const fn new(white: GameClock, black: GameClock) -> Self {
         Self {
-            white: config.white_clock.base,
-            black: config.black_clock.base,
-            white_increment: config.white_clock.increment,
-            black_increment: config.black_clock.increment,
+            white: white.base,
+            black: black.base,
+            white_increment: white.increment,
+            black_increment: black.increment,
         }
+    }
+
+    /// Has `engine`, playing `side`, search its position on the clock and charges it for
+    /// the time it took.
+    fn search(&mut self, engine: &mut UciEngine, side: Color) -> Result<Analysis, GameEndReason> {
+        let start = Instant::now();
+        let reply = engine
+            .go(
+                self.white,
+                self.black,
+                self.white_increment,
+                self.black_increment,
+            )
+            .map_err(|_| GameEndReason::EngineCrash)?;
+        self.charge(side, Millis::from_duration(start.elapsed()))?;
+        Ok(reply)
     }
 
     /// Charges `side` for a move that took `elapsed`, then adds its
@@ -297,14 +339,39 @@ impl Clocks {
     }
 }
 
-/// A game in progress: the position, the moves that reached it, the clocks and the
-/// engines' scores so far.
+/// What each side may still spend in a game in progress.
+enum Allowance {
+    Clocks(Clocks),
+    NodesPerMove(NonZeroU64),
+}
+
+impl Allowance {
+    const fn new(pace: Pace) -> Self {
+        match pace {
+            Pace::Clocks { white, black } => Self::Clocks(Clocks::new(white, black)),
+            Pace::NodesPerMove(nodes) => Self::NodesPerMove(nodes),
+        }
+    }
+
+    /// Has `engine`, playing `side`, search its position within what `side` may spend.
+    fn search(&mut self, engine: &mut UciEngine, side: Color) -> Result<Analysis, GameEndReason> {
+        match self {
+            Self::Clocks(clocks) => clocks.search(engine, side),
+            Self::NodesPerMove(nodes) => engine
+                .go_nodes(*nodes)
+                .map_err(|_| GameEndReason::EngineCrash),
+        }
+    }
+}
+
+/// A game in progress: the position, the moves that reached it, what each side may still
+/// spend and the engines' scores so far.
 struct Game<'a> {
     /// The start FEN to send engines, or `None` for the standard start.
     start_fen: Option<&'a str>,
     board: Board,
     moves: Vec<String>,
-    clocks: Clocks,
+    allowance: Allowance,
     adjudicator: Adjudicator,
 }
 
@@ -314,7 +381,7 @@ impl<'a> Game<'a> {
             start_fen: (config.start.fen() != START_FEN).then(|| config.start.fen()),
             board: config.start.board.clone(),
             moves: Vec::new(),
-            clocks: Clocks::new(config),
+            allowance: Allowance::new(config.pace),
             adjudicator: Adjudicator::new(MATCH_ADJUDICATION),
         }
     }
@@ -341,13 +408,7 @@ impl<'a> Game<'a> {
         engine
             .set_position(self.start_fen, &self.moves)
             .map_err(|_| GameEndReason::EngineCrash)?;
-        let start = Instant::now();
-        let c = &self.clocks;
-        let reply = engine
-            .go(c.white, c.black, c.white_increment, c.black_increment)
-            .map_err(|_| GameEndReason::EngineCrash)?;
-        self.clocks
-            .charge(self.board.turn(), Millis::from_duration(start.elapsed()))?;
+        let reply = self.allowance.search(engine, self.board.turn())?;
         let bestmove = reply.best_move.unwrap_or_default();
         let Some(m) = parse_uci_move(&self.board, &bestmove) else {
             report_rejected_move(&engine.name, &bestmove, &self.board);
@@ -462,23 +523,46 @@ done
         )
     }
 
+    /// The scripted engine, but only answering a search for exactly `nodes` nodes.
+    #[cfg(unix)]
+    fn node_limited_engine(nodes: u64) -> String {
+        scripted_engine(0).replace("go*)", &format!("\"go nodes {nodes}\")"))
+    }
+
+    const fn clock(base_ms: i64) -> GameClock {
+        GameClock {
+            base: Millis::new(base_ms),
+            increment: Millis::ZERO,
+        }
+    }
+
     /// Plays a game of at most five moves each between engines reporting these scores.
     #[cfg(unix)]
     fn play_scripted_game(name: &str, white_score: i32, black_score: i32) -> GameOutcome {
+        let pace = Pace::Clocks {
+            white: clock(60_000),
+            black: clock(60_000),
+        };
+        play_five_moves(
+            name,
+            &scripted_engine(white_score),
+            &scripted_engine(black_score),
+            pace,
+        )
+    }
+
+    /// Plays a game of at most five moves each between two engine scripts.
+    #[cfg(unix)]
+    fn play_five_moves(name: &str, white: &str, black: &str, pace: Pace) -> GameOutcome {
         use crate::test_support::write_engine;
         let dir = std::env::temp_dir().join(format!("chess-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let white_path = write_engine(&dir, "white", &scripted_engine(white_score));
-        let black_path = write_engine(&dir, "black", &scripted_engine(black_score));
+        let white_path = write_engine(&dir, "white", white);
+        let black_path = write_engine(&dir, "black", black);
         let mut white = UciEngine::start(&white_path, &[], None).unwrap();
         let mut black = UciEngine::start(&black_path, &[], None).unwrap();
-        let clock = GameClock {
-            base: Millis::new(60_000),
-            increment: Millis::ZERO,
-        };
         let config = GameConfig {
-            white_clock: clock,
-            black_clock: clock,
+            pace,
             max_moves: 5,
             start: StartPosition::parse(START_FEN).unwrap(),
         };
@@ -506,6 +590,36 @@ done
 
         assert_eq!(outcome.reason, GameEndReason::MoveLimitExceeded);
         assert_eq!(outcome.move_count, 10);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_node_paced_game_asks_both_engines_for_that_many_nodes_every_move() {
+        let engine = node_limited_engine(2500);
+        let pace = Pace::NodesPerMove(NonZeroU64::new(2500).unwrap());
+
+        let outcome = play_five_moves("node-paced", &engine, &engine, pace);
+
+        assert_eq!(outcome.reason, GameEndReason::MoveLimitExceeded);
+        assert_eq!(outcome.move_count, 10);
+    }
+
+    #[test]
+    fn swapping_sides_exchanges_the_clocks_and_keeps_a_node_count() {
+        let clocks = Pace::Clocks {
+            white: clock(1000),
+            black: clock(2000),
+        };
+        let nodes = Pace::NodesPerMove(NonZeroU64::MIN);
+
+        assert_eq!(
+            clocks.with_sides_swapped(),
+            Pace::Clocks {
+                white: clock(2000),
+                black: clock(1000),
+            }
+        );
+        assert_eq!(nodes.with_sides_swapped(), nodes);
     }
 
     #[test]
