@@ -29,7 +29,6 @@ for superbatch in $(seq 100 100 "$superbatches"); do
 done
 check_engine_against_float "$net"
 
-idle_machine_concurrency() { echo "$idle_concurrency"; }
-sprt_then_confirm "$net" "$best_net" 0,10 idle_machine_concurrency
+passes_sprt "$net" "$best_net" 0,10 "$idle_concurrency" && confirm_on_the_clock "$net" "$best_net"
 play_match "$net-vs-$stockfish_net" "$net" "$stockfish_net" 1000 "$idle_concurrency" "${time_control[@]}"
 echo "long run done"
