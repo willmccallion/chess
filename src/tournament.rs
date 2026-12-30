@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// One side of a tournament: the engine binary, the UCI options it is given,
 /// the name it is shown under and its clock.
@@ -150,6 +150,38 @@ fn format_elo(wdl: Wdl) -> String {
     }
 }
 
+/// Engine 1's Elo estimate with its 95% error, from pairs once there are any.
+fn format_elo_with_error(standings: &Standings) -> String {
+    let elo = format_elo(standings.e1);
+    let error = match standings.penta.elo() {
+        Some((_, pair_error)) => Some(pair_error),
+        None => elo_error_95(standings.e1),
+    };
+    match error {
+        Some(error) => format!("{elo} +/- {error:.0} Elo"),
+        None => format!("{elo} Elo"),
+    }
+}
+
+/// How many games pass between progress lines.
+const PROGRESS_INTERVAL: usize = 100;
+
+/// The score, speed and time left after `elapsed` of a tournament of `rounds` games. SPRT
+/// can end it sooner, so the time left is a limit.
+fn format_progress(standings: &Standings, rounds: usize, elapsed: Duration) -> String {
+    let completed = standings.completed();
+    let games_per_hour = completed as f64 * 3600.0 / elapsed.as_secs_f64();
+    let hours_left = rounds.saturating_sub(completed) as f64 / games_per_hour;
+    let minutes_left = (hours_left * 60.0).ceil() as usize;
+    format!(
+        "  Progress: {completed}/{rounds} games, {}, {games_per_hour:.0} games/hour, \
+         at most {}h{:02}m left",
+        format_elo_with_error(standings),
+        minutes_left / 60,
+        minutes_left % 60,
+    )
+}
+
 /// `n` as a percentage of `total`, six characters wide.
 fn format_pct(n: usize, total: usize) -> String {
     if total == 0 {
@@ -197,24 +229,16 @@ const SUMMARY_RULE: &str = "====================================================
 /// The score with its Elo estimate, then the game, pair, SPRT and speed counts.
 fn print_score_lines(standings: &Standings, elapsed: f64) {
     let total = standings.completed();
-    let elo = format_elo(standings.e1);
-    let err = match standings.penta.elo() {
-        Some((_, pair_error)) => Some(pair_error),
-        None => elo_error_95(standings.e1),
-    };
     let draw_rate = if total > 0 {
         standings.e1.draws as f64 / total as f64 * 100.0
     } else {
         0.0
     };
-    let elo_str = match err {
-        Some(e) => format!("{elo} +/- {e:.0} Elo"),
-        None => format!("{elo} Elo"),
-    };
     println!(
-        "  Score: {:.1} - {:.1}  [{elo_str}]",
+        "  Score: {:.1} - {:.1}  [{}]",
         standings.e1.points(),
-        standings.e1.opponent().points()
+        standings.e1.opponent().points(),
+        format_elo_with_error(standings)
     );
     println!("  Games: {total}    Draw rate: {draw_rate:.1}%");
     if standings.penta.pairs() > 0 {
@@ -362,14 +386,13 @@ pub fn run_tournament(mut config: TournamentConfig) -> Result<(), String> {
     check_engine_paths(&config)?;
     print_header(&config);
 
-    let start_time = Instant::now();
     let tournament = Tournament::new(config);
     thread::scope(|scope| {
         for _ in 0..tournament.config.concurrency {
             scope.spawn(|| run_worker(&tournament));
         }
     });
-    let elapsed = start_time.elapsed().as_secs_f64();
+    let elapsed = tournament.started.elapsed().as_secs_f64();
 
     let Tournament {
         config, standings, ..
@@ -456,6 +479,7 @@ fn print_header(config: &TournamentConfig) {
 /// hand out, the standings, and whether SPRT has ended the tournament.
 struct Tournament {
     config: TournamentConfig,
+    started: Instant,
     next_game: AtomicUsize,
     standings: Mutex<Standings>,
     stop: AtomicBool,
@@ -465,6 +489,7 @@ impl Tournament {
     fn new(config: TournamentConfig) -> Self {
         Self {
             config,
+            started: Instant::now(),
             next_game: AtomicUsize::new(0),
             standings: Mutex::new(Standings::default()),
             stop: AtomicBool::new(false),
@@ -497,6 +522,13 @@ impl Tournament {
         print_game_line(&self.config, &standings, e1_color, outcome);
         if pair_completed {
             self.check_sprt(&mut standings);
+        }
+        if standings.completed().is_multiple_of(PROGRESS_INTERVAL) {
+            let elapsed = self.started.elapsed();
+            println!(
+                "{}",
+                format_progress(&standings, self.config.rounds, elapsed)
+            );
         }
     }
 
@@ -645,6 +677,41 @@ mod tests {
         let shown = [format_elo(wdl(2, 2, 0)), format_elo(wdl(1000, 1001, 0))];
 
         assert_eq!(shown, ["0", "0"]);
+    }
+
+    fn standings_with(e1: Wdl) -> Standings {
+        Standings {
+            e1,
+            ..Standings::default()
+        }
+    }
+
+    #[test]
+    fn progress_shows_the_score_speed_and_time_left() {
+        let shown = format_progress(
+            &standings_with(wdl(30, 30, 40)),
+            400,
+            Duration::from_mins(20),
+        );
+
+        assert_eq!(
+            shown,
+            "  Progress: 100/400 games, 0 +/- 69 Elo, 300 games/hour, at most 1h00m left"
+        );
+    }
+
+    #[test]
+    fn progress_has_no_time_left_after_the_last_game() {
+        let shown = format_progress(
+            &standings_with(wdl(100, 0, 0)),
+            100,
+            Duration::from_secs(3600),
+        );
+
+        assert_eq!(
+            shown,
+            "  Progress: 100/100 games, +inf Elo, 100 games/hour, at most 0h00m left"
+        );
     }
 
     #[test]
