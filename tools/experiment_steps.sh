@@ -15,7 +15,8 @@ validation=$data/val-leela-may24.txt
 stockfish_net=sf18-net
 loader_threads=10
 # Screening matches search this many nodes a move, about 8 times the games an hour of 10+0.1.
-# On two pairs of nets they agreed with timed matches, and 25000 nodes agreed with 10000.
+# They pick the same winner as timed matches but show larger gaps: +18 against +5 Elo, and
+# -14 against -7. So they decide what to test further, not how much a net gains.
 screening_nodes=10000
 screening_rounds=20000
 timed_rounds=4000
